@@ -1,0 +1,35 @@
+usecaseDiagram
+  actor "Peer User" as User
+  actor "Remote Peer" as Remote
+
+  rectangle "Digital Baithak Peer" {
+    (Join P2P Group) as Join
+    (Send Ordered Group Message) as GroupChat
+    (Send Private DM) as PrivateDM
+    (Share 2MB+ File) as ShareFile
+    (Multi-Source Download) as Download
+    (Failover to Replica) as Failover
+    (Discover and Maintain Membership) as Membership
+    (Reliable UDP Delivery) as Reliable
+    (Verify SHA-256 Integrity) as Verify
+  }
+
+  User --> Join
+  User --> GroupChat
+  User --> PrivateDM
+  User --> ShareFile
+  User --> Download
+
+  Remote --> Join
+  Remote --> GroupChat
+  Remote --> PrivateDM
+  Remote --> ShareFile
+  Remote --> Download
+
+  Join ..> Membership : <<include>>
+  GroupChat ..> Reliable : <<include>>
+  PrivateDM ..> Reliable : <<include>>
+  ShareFile ..> Reliable : <<include>>
+  Download ..> Verify : <<include>>
+  Download ..> Failover : <<extend>>
+  Failover ..> Reliable : <<include>>
