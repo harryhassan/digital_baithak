@@ -1,0 +1,51 @@
+flowchart TD
+  Start((Peer starts)) --> Configure["Configure UDP port and peer ID"]
+  Configure --> Fork{{"Parallel fork"}}
+
+  subgraph JoinLane["Peer join lane"]
+    direction TB
+    SendJoin["Broadcast JOIN or contact bootstrap"]
+    ReceiveList["Receive PEER_LIST"]
+    UpdatePeers["Update active peer table"]
+    SyncManifest["Receive file manifest and chunk locations"]
+    VerifyChunks["Verify assigned chunks and advertise ownership"]
+    SendJoin --> ReceiveList --> UpdatePeers --> SyncManifest --> VerifyChunks
+  end
+
+  subgraph HeartbeatLane["Heartbeat loop lane"]
+    direction TB
+    SendHeartbeat["Send HEARTBEAT"]
+    ReceiveHeartbeat["Process peer HEARTBEAT"]
+    RefreshLiveness["Refresh last-seen timestamps"]
+    TimeoutCheck{"Peer timeout?"}
+    MarkInactive["Mark peer inactive and trigger re-replication"]
+    WaitHeartbeat["Wait for next heartbeat interval"]
+    SendHeartbeat --> ReceiveHeartbeat --> RefreshLiveness --> TimeoutCheck
+    TimeoutCheck -- "yes" --> MarkInactive --> WaitHeartbeat
+    TimeoutCheck -- "no" --> WaitHeartbeat
+    WaitHeartbeat --> SendHeartbeat
+  end
+
+  subgraph OrderingLane["Hold-back queue message-ordering lane"]
+    direction TB
+    ReceiveChat["Receive CHAT_MSG"]
+    ValidatePacket["Validate DBP v1 header and sequence"]
+    Expected{"Sequence is next expected?"}
+    Buffer["Buffer message by sender ID"]
+    Deliver["Deliver message once"]
+    Drain["Drain consecutive buffered messages"]
+    Ack["Send ACK"]
+    ReceiveChat --> ValidatePacket --> Expected
+    Expected -- "no, sequence is ahead" --> Buffer --> Ack
+    Expected -- "yes" --> Deliver --> Drain --> Ack
+    Ack --> ReceiveChat
+  end
+
+  Fork --> SendJoin
+  Fork --> SendHeartbeat
+  Fork --> ReceiveChat
+  VerifyChunks --> JoinPoint{{"Parallel join"}}
+  WaitHeartbeat --> JoinPoint
+  Ack --> JoinPoint
+  JoinPoint --> Ready["Peer remains available for chat and file transfer"]
+  Ready --> Stop(("Leave or continue"))
