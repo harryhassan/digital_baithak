@@ -1,0 +1,26 @@
+stateDiagram-v2
+    state "Peer membership lifecycle" as PeerLifecycle {
+        [*] --> JOINING : start / send JOIN
+        JOINING --> ACTIVE : peer list received and local state synchronized
+        JOINING --> JOINING : retry discovery
+        ACTIVE --> SUSPECT : heartbeat timeout or repeated packet loss
+        SUSPECT --> ACTIVE : valid heartbeat or packet received
+        SUSPECT --> DEAD : liveness timeout expires
+        ACTIVE --> LEFT : graceful LEAVE received
+        SUSPECT --> LEFT : graceful LEAVE received
+        DEAD --> [*]
+        LEFT --> [*]
+    }
+
+    state "File download lifecycle" as DownloadLifecycle {
+        [*] --> PENDING : request download
+        PENDING --> DOWNLOADING : manifest found / schedule chunks
+        DOWNLOADING --> DOWNLOADING : chunk received and hash verified
+        DOWNLOADING --> FAILOVER_RETRY : source timeout, failure, or departure
+        FAILOVER_RETRY --> DOWNLOADING : unfinished chunks reassigned to surviving replicas
+        DOWNLOADING --> VERIFIED : all chunks assembled and whole-file SHA-256 matches
+        FAILOVER_RETRY --> VERIFIED : final retry succeeds and whole-file SHA-256 matches
+        DOWNLOADING --> [*] : no source remains for a required chunk
+        FAILOVER_RETRY --> [*] : no surviving replica has a required chunk
+        VERIFIED --> [*]
+    }

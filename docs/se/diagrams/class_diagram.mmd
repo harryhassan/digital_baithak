@@ -1,0 +1,125 @@
+classDiagram
+    direction LR
+
+    class Packet {
+        +int msg_type
+        +int seq_num
+        +bytes sender_id
+        +bytes payload
+        +pack() bytes
+        +unpack(data) Packet
+        +from_json(data) Packet
+        +json_payload() dict
+    }
+
+    class ReliableUDPSocket {
+        -socket udp_socket
+        -dict pending_acks
+        -set received_sequences
+        -Thread listener_thread
+        -Thread retransmission_thread
+        +send(packet, address) None
+        +receive() Packet
+        +acknowledge(packet) None
+        +close() None
+    }
+
+    class PeerTable {
+        -dict peers
+        -Lock lock
+        +add_peer(peer_id, address) None
+        +update_last_seen(peer_id) None
+        +mark_suspect(peer_id) None
+        +mark_left(peer_id) None
+        +active_peers() list
+        +subscribe_departures(callback) None
+    }
+
+    class ChatManager {
+        -ReliableUDPSocket transport
+        -dict next_sequence_by_sender
+        -dict holdback_queues
+        +send_group_message(text) None
+        +receive_chat(packet) None
+        +deliver_in_order(sender_id) None
+        +send_private_message(peer_id, text) None
+    }
+
+    class FileChunker {
+        +int chunk_size
+        +split_file(filepath) tuple
+        +reassemble_file(chunks, total_chunks, expected_sha256, output_path) bool
+        +hash_chunk(data) str
+        +hash_file(filepath) str
+    }
+
+    class ManifestRegistry {
+        -dict manifests
+        -Lock lock
+        +register_manifest(manifest) None
+        +add_chunk_holder(file_id, index, peer_id) None
+        +remove_peer_from_all(peer_id) None
+        +get_manifest(file_id) FileManifest
+        +get_chunk_holders(file_id, index) set
+        +get_under_replicated_chunks(min_replicas) list
+        +to_json() str
+    }
+
+    class ReplicaManager {
+        -ManifestRegistry registry
+        -PeerTable peer_table
+        -ReliableUDPSocket transport
+        +place_replicas(file_id) None
+        +store_chunk(peer_id, file_id, index, data) bool
+        +sync_peer(peer_id) None
+        +rebalance() None
+    }
+
+    class MultiSourceDownloader {
+        -ManifestRegistry registry
+        -PeerTable peer_table
+        -ReliableUDPSocket transport
+        -FileChunker chunker
+        -Executor worker_pool
+        -dict chunk_states
+        +download(file_id, output_path) bool
+        +schedule_chunks(file_id) None
+        +on_peer_departure(peer_id) None
+        +retry_from_replica(file_id, index) None
+        +verify_and_assemble(file_id, output_path) bool
+    }
+
+    class FileManifest {
+        +str file_id
+        +str filename
+        +int file_size
+        +str file_sha256
+        +int total_chunks
+        +list chunk_hashes
+        +dict chunk_locations
+    }
+
+    class ChunkData {
+        +int index
+        +bytes data
+        +str sha256
+    }
+
+    ReliableUDPSocket ..> Packet : encodes and decodes
+    ChatManager ..> ReliableUDPSocket : sends CHAT_MSG
+    ChatManager ..> PeerTable : resolves active recipients
+    FileChunker *-- "0..*" ChunkData : creates
+    ManifestRegistry *-- "0..*" FileManifest : owns metadata
+    ReplicaManager *-- ManifestRegistry : updates placement state
+    ReplicaManager ..> PeerTable : selects active holders
+    ReplicaManager ..> ReliableUDPSocket : sends CHUNK_STORE
+    MultiSourceDownloader ..> ManifestRegistry : reads hashes and locations
+    MultiSourceDownloader ..> PeerTable : selects sources and observes departures
+    MultiSourceDownloader ..> ReliableUDPSocket : requests CHUNK_DATA
+    MultiSourceDownloader ..> FileChunker : verifies and assembles
+    ChatManager ..> Packet : handles CHAT_MSG payloads
+    ReplicaManager ..> Packet : handles FILE_ANNOUNCE and CHUNK_STORE
+    MultiSourceDownloader ..> Packet : handles CHUNK_REQUEST and CHUNK_DATA
+
+    note for Packet "Design view: DBP v1 packet value object; 20-byte header is encoded by the protocol layer."
+    note for MultiSourceDownloader "Design view: worker pool retries unfinished chunks from surviving replicas; completion requires chunk and whole-file SHA-256 checks."
