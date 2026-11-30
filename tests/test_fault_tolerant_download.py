@@ -1,0 +1,222 @@
+"""Tests for the DBP v1 parallel multi-source downloader."""
+
+from dataclasses import dataclass
+import hashlib
+import math
+import struct
+import threading
+from typing import Sequence
+
+import pytest
+
+from src.protocol.constants import CHUNK_SIZE, HEADER_SIZE, MAX_UDP_PAYLOAD, MsgType
+from src.protocol.packet import Packet
+from src.transfer.downloader import (
+    DownloadError,
+    MultiSourceDownloader,
+)
+
+_FRAGMENT_HEADER = struct.Struct("!32sI32sI16sHHII")
+_FRAGMENT_DATA_MAX = MAX_UDP_PAYLOAD - HEADER_SIZE - _FRAGMENT_HEADER.size
+
+
+@dataclass(frozen=True)
+class Source:
+    peer_id: str
+    address: tuple[str, int]
+
+
+@dataclass(frozen=True)
+class Manifest:
+    file_id: str
+    size: int
+    chunk_size: int
+    chunk_hashes: tuple[str, ...]
+    file_sha256: str
+
+
+class FakeRegistry:
+    def __init__(self, manifest: Manifest, holders: Sequence[Source]) -> None:
+        self.manifest = manifest
+        self.holders = tuple(holders)
+        self.queries: list[tuple[str, int]] = []
+
+    def get_manifest(self, file_id: str) -> Manifest | None:
+        return self.manifest if file_id.lower() == self.manifest.file_id else None
+
+    def get_chunk_holders(self, file_id: str, chunk_index: int) -> Sequence[Source]:
+        self.queries.append((file_id, chunk_index))
+        return self.holders
+
+
+class FakeChunker:
+    def __init__(self) -> None:
+        self.received: tuple[bytes, ...] | None = None
+
+    def reassemble_file(self, chunks: Sequence[bytes]) -> bytes:
+        self.received = tuple(chunks)
+        return b"".join(chunks)
+
+
+class FakeTransport:
+    """In-memory transport that emits fragmented CHUNK_DATA responses."""
+
+    sender_id = "down0001"
+
+    def __init__(
+        self,
+        source_by_address: dict[tuple[str, int], Source],
+        chunks: Sequence[bytes],
+        corrupt_first_response_from: str | None = None,
+    ) -> None:
+        self.source_by_address = source_by_address
+        self.chunks = tuple(chunks)
+        self.corrupt_first_response_from = corrupt_first_response_from
+        self.handlers = {}
+        self.requests: list[tuple[str, int]] = []
+        self.datagram_sizes: list[int] = []
+        self._next_seq = 0
+        self._lock = threading.Lock()
+        self._initial_chunks: set[int] = set()
+        self._corrupted: set[tuple[str, int]] = set()
+        self._first_chunk_barrier = threading.Barrier(2)
+
+    def register_handler(self, msg_type: MsgType | None, handler) -> None:
+        assert msg_type == MsgType.CHUNK_DATA
+        self.handlers[msg_type] = handler
+
+    def send_reliable(
+        self,
+        packet: Packet,
+        addr: tuple[str, int],
+        wait: bool = False,
+        timeout: float | None = None,
+        on_failure=None,
+    ) -> int:
+        assert packet.msg_type == MsgType.CHUNK_REQUEST
+        request = packet.json_payload()
+        source = self.source_by_address[addr]
+        chunk_index = request["chunk_index"]
+        with self._lock:
+            self.requests.append((source.peer_id, chunk_index))
+            is_first_request_for_chunk = chunk_index not in self._initial_chunks
+            self._initial_chunks.add(chunk_index)
+            synchronize_first_pair = is_first_request_for_chunk and len(self._initial_chunks) <= 2
+        if synchronize_first_pair:
+            self._first_chunk_barrier.wait(timeout=2.0)
+        data = self.chunks[chunk_index]
+        with self._lock:
+            corrupt = (
+                self.corrupt_first_response_from == source.peer_id
+                and (source.peer_id, chunk_index) not in self._corrupted
+            )
+            if corrupt:
+                self._corrupted.add((source.peer_id, chunk_index))
+        if corrupt:
+            data = bytes([data[0] ^ 1]) + data[1:]
+
+        transfer_id = bytes.fromhex(request["transfer_id"])
+        digest = bytes.fromhex(request["chunk_sha256"])
+        file_digest = bytes.fromhex(request["file_id"])
+        fragment_count = math.ceil(len(data) / _FRAGMENT_DATA_MAX)
+        for fragment_index in range(fragment_count):
+            offset = fragment_index * _FRAGMENT_DATA_MAX
+            fragment = data[offset : offset + _FRAGMENT_DATA_MAX]
+            envelope = _FRAGMENT_HEADER.pack(
+                file_digest,
+                chunk_index,
+                digest,
+                len(self.chunks[chunk_index]),
+                transfer_id,
+                fragment_index,
+                fragment_count,
+                offset,
+                len(fragment),
+            )
+            with self._lock:
+                seq_num = self._next_seq
+                self._next_seq += 1
+            response = Packet(
+                msg_type=MsgType.CHUNK_DATA,
+                seq_num=seq_num,
+                sender_id=source.peer_id,
+                payload=envelope + fragment,
+            )
+            self.datagram_sizes.append(HEADER_SIZE + len(response.payload))
+            self.handlers[MsgType.CHUNK_DATA](response, addr)
+
+        return packet.seq_num
+
+    def wait_for_ack(self, seq_num: int, timeout: float | None = None) -> bool:
+        return True
+
+
+def make_manifest(chunks: Sequence[bytes]) -> Manifest:
+    file_bytes = b"".join(chunks)
+    file_hash = hashlib.sha256(file_bytes).hexdigest()
+    return Manifest(
+        file_id=file_hash,
+        size=len(file_bytes),
+        chunk_size=CHUNK_SIZE,
+        chunk_hashes=tuple(hashlib.sha256(chunk).hexdigest() for chunk in chunks),
+        file_sha256=file_hash,
+    )
+
+
+def make_downloader(
+    chunks: Sequence[bytes],
+    *,
+    corrupt_first_response_from: str | None = None,
+) -> tuple[MultiSourceDownloader, FakeRegistry, FakeTransport, FakeChunker, tuple[Source, Source]]:
+    sources = (
+        Source("peer0001", ("127.0.0.1", 9101)),
+        Source("peer0002", ("127.0.0.1", 9102)),
+    )
+    manifest = make_manifest(chunks)
+    registry = FakeRegistry(manifest, sources)
+    transport = FakeTransport(
+        {source.address: source for source in sources},
+        chunks,
+        corrupt_first_response_from=corrupt_first_response_from,
+    )
+    chunker = FakeChunker()
+    downloader = MultiSourceDownloader(transport, registry, chunker)
+    return downloader, registry, transport, chunker, sources
+
+
+def test_downloads_fragmented_chunks_in_parallel_from_two_sources() -> None:
+    chunks = (b"a" * CHUNK_SIZE, b"b" * 777)
+    downloader, registry, transport, chunker, sources = make_downloader(chunks)
+
+    result = downloader.download(registry.manifest.file_id)
+
+    assert result == b"".join(chunks)
+    assert chunker.received == chunks
+    assert registry.queries == [(registry.manifest.file_id, 0), (registry.manifest.file_id, 1)]
+    assert {peer_id for peer_id, _ in transport.requests} == {
+        source.peer_id for source in sources
+    }
+    assert all(size <= MAX_UDP_PAYLOAD for size in transport.datagram_sizes)
+    assert sorted(transport.datagram_sizes, reverse=True)[0] == MAX_UDP_PAYLOAD
+    assert len(transport.datagram_sizes) == 3  # 2 fragments + 1 small chunk
+
+
+def test_retries_hash_mismatched_chunk_from_another_replica() -> None:
+    chunks = (b"x" * CHUNK_SIZE, b"y" * CHUNK_SIZE)
+    downloader, registry, transport, _chunker, _sources = make_downloader(
+        chunks,
+        corrupt_first_response_from="peer0001",
+    )
+
+    assert downloader.download(registry.manifest.file_id) == b"".join(chunks)
+    assert ("peer0001", 0) in transport.requests
+    assert ("peer0002", 0) in transport.requests
+
+
+def test_multichunk_download_rejects_a_single_replica_peer() -> None:
+    chunks = (b"a" * CHUNK_SIZE, b"b" * CHUNK_SIZE)
+    downloader, registry, _transport, _chunker, _sources = make_downloader(chunks)
+    registry.holders = registry.holders[:1]
+
+    with pytest.raises(DownloadError, match="at least two distinct peers"):
+        downloader.download(registry.manifest.file_id)
