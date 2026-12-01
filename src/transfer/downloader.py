@@ -14,11 +14,13 @@ import hashlib
 from pathlib import Path
 import struct
 import threading
+import time
 from typing import Callable, Protocol, Sequence
 import uuid
 
 from src.protocol.constants import CHUNK_SIZE, HEADER_SIZE, MAX_UDP_PAYLOAD, MsgType
 from src.protocol.packet import Packet
+from src.transfer.fault_handler import DownloadFaultHandler
 
 Address = tuple[str, int]
 ChunkDataHandler = Callable[[Packet, Address], None]
@@ -126,6 +128,7 @@ class MultiSourceDownloader:
         *,
         request_timeout: float = 2.5,
         response_timeout: float = 2.5,
+        fault_handler: DownloadFaultHandler | None = None,
     ) -> None:
         if request_timeout <= 0 or response_timeout <= 0:
             raise ValueError("request_timeout and response_timeout must be positive")
@@ -134,6 +137,7 @@ class MultiSourceDownloader:
         self._chunker = file_chunker
         self._request_timeout = request_timeout
         self._response_timeout = response_timeout
+        self._fault_handler = fault_handler
         self._pending_lock = threading.Lock()
         self._pending: dict[bytes, _PendingChunk] = {}
         self._closed = False
@@ -174,20 +178,32 @@ class MultiSourceDownloader:
             )
 
         source_order = self._balance_sources(holders_by_chunk)
+        download_id = (
+            self._fault_handler.begin_download(file_id, holders_by_chunk)
+            if self._fault_handler is not None
+            else None
+        )
         chunk_results: list[bytes | None] = [None] * chunk_count
-        with ThreadPoolExecutor(max_workers=4, thread_name_prefix="dbp-chunk") as executor:
-            futures: dict[Future[bytes], int] = {
-                executor.submit(
-                    self._download_chunk,
-                    manifest,
-                    chunk_index,
-                    source_order[chunk_index],
-                ): chunk_index
-                for chunk_index in range(chunk_count)
-            }
-            for future in as_completed(futures):
-                chunk_index = futures[future]
-                chunk_results[chunk_index] = future.result()
+        try:
+            with ThreadPoolExecutor(max_workers=4, thread_name_prefix="dbp-chunk") as executor:
+                futures: dict[Future[bytes], int] = {
+                    executor.submit(
+                        self._download_chunk,
+                        manifest,
+                        chunk_index,
+                        source_order[chunk_index],
+                        download_id,
+                    ): chunk_index
+                    for chunk_index in range(chunk_count)
+                }
+                for future in as_completed(futures):
+                    chunk_index = futures[future]
+                    chunk_results[chunk_index] = future.result()
+                    if download_id is not None:
+                        self._fault_handler.mark_complete(download_id, chunk_index)
+        finally:
+            if download_id is not None:
+                self._fault_handler.finish_download(download_id)
 
         if any(chunk is None for chunk in chunk_results):
             raise DownloadError("Download ended with one or more incomplete chunks")
@@ -290,6 +306,7 @@ class MultiSourceDownloader:
         manifest: FileManifest,
         chunk_index: int,
         sources: Sequence[ChunkSource],
+        download_id: str | None = None,
     ) -> bytes:
         chunk_digest = bytes.fromhex(manifest.chunk_hashes[chunk_index])
         chunk_length = min(
@@ -297,7 +314,22 @@ class MultiSourceDownloader:
             manifest.size - chunk_index * manifest.chunk_size,
         )
         failures: list[str] = []
-        for source in sources:
+        attempted: set[str] = set()
+        while True:
+            if self._fault_handler is not None and download_id is not None:
+                source = self._fault_handler.next_source(download_id, chunk_index)
+                if source is None:
+                    break
+                sources = (source,)
+            else:
+                source = next(
+                    (candidate for candidate in sources
+                     if self._canonical_peer_id(candidate.peer_id) not in attempted),
+                    None,
+                )
+                if source is None:
+                    break
+            attempted.add(self._canonical_peer_id(source.peer_id))
             transfer_id = uuid.uuid4().bytes
             pending = _PendingChunk(
                 transfer_id=transfer_id,
@@ -313,7 +345,24 @@ class MultiSourceDownloader:
                     raise DownloadError("Downloader is closed")
                 self._pending[transfer_id] = pending
 
+            def wake_on_departure() -> None:
+                pending.error = DownloadError(
+                    f"Source peer {source.peer_id} left during chunk {chunk_index}"
+                )
+                pending.event.set()
+
+            if self._fault_handler is not None and download_id is not None:
+                self._fault_handler.watch_assignment(
+                    download_id, chunk_index, source.peer_id, wake_on_departure
+                )
+
             try:
+                attempt_timeout = (
+                    self._fault_handler.request_timeout
+                    if self._fault_handler is not None
+                    else max(self._request_timeout, self._response_timeout)
+                )
+                deadline = time.monotonic() + attempt_timeout
                 request = Packet.from_json(
                     MsgType.CHUNK_REQUEST,
                     seq_num=0,
@@ -326,13 +375,14 @@ class MultiSourceDownloader:
                     },
                 )
                 seq_num = self._transport.send_reliable(request, source.address)
+                remaining = max(0.0, deadline - time.monotonic())
                 acknowledged = self._transport.wait_for_ack(
                     seq_num,
-                    timeout=self._request_timeout,
+                    timeout=remaining,
                 )
                 if not acknowledged and not pending.event.is_set():
                     raise TimeoutError(f"No ACK for request from peer {source.peer_id}")
-                if not pending.event.wait(timeout=self._response_timeout):
+                if not pending.event.wait(timeout=max(0.0, deadline - time.monotonic())):
                     raise TimeoutError(f"No CHUNK_DATA response from peer {source.peer_id}")
                 if pending.error is not None:
                     raise pending.error
@@ -344,6 +394,10 @@ class MultiSourceDownloader:
             except (OSError, TimeoutError, ValueError, DownloadError) as exc:
                 failures.append(f"{source.peer_id}: {exc}")
             finally:
+                if self._fault_handler is not None and download_id is not None:
+                    self._fault_handler.unwatch_assignment(
+                        download_id, source.peer_id, wake_on_departure
+                    )
                 with self._pending_lock:
                     self._pending.pop(transfer_id, None)
 
