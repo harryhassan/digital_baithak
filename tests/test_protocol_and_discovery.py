@@ -8,6 +8,7 @@ import time
 import pytest
 
 from src.membership.discovery import PeerDiscovery
+from src.membership.heartbeat import HeartbeatMonitor
 from src.membership.peer_table import PeerInfo, PeerTable
 from src.protocol.constants import (
     ACK_TIMEOUT,
@@ -436,5 +437,105 @@ def test_peer_discovery_port_range_broadcast_without_bootstrap() -> None:
         disc_3.discover(broadcast=True)
         assert found_all.wait(timeout=2.0)
         assert {"peer0011", "peer0022"}.issubset({p.peer_id for p in table_3.get_active_peers()})
+
+
+def test_four_peer_discovery_heartbeats_graceful_leave_and_crash_detection() -> None:
+    """Verify 4 localhost peers discover each other, stay alive via heartbeats, and detect leave/crash."""
+    with (
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="peer0001") as sock_1,
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="peer0002") as sock_2,
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="peer0003") as sock_3,
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="peer0004") as sock_4,
+    ):
+        ports = (sock_1.port, sock_2.port, sock_3.port, sock_4.port)
+        tables = [PeerTable(), PeerTable(), PeerTable(), PeerTable()]
+        all_discovered = [threading.Event() for _ in range(4)]
+
+        def make_join_hook(idx: int):
+            def _hook(_info: PeerInfo) -> None:
+                if len(tables[idx].get_active_peers()) == 3:
+                    all_discovered[idx].set()
+
+            return _hook
+
+        discoveries = [
+            PeerDiscovery(
+                sock,
+                tables[idx],
+                display_name=f"Peer{idx + 1}",
+                advertise_host="127.0.0.1",
+                port_range=ports,
+                broadcast_host="127.0.0.1",
+                on_peer_joined=make_join_hook(idx),
+            )
+            for idx, sock in enumerate((sock_1, sock_2, sock_3, sock_4))
+        ]
+
+        left_events_p1: list[str] = []
+        left_events_p4: list[str] = []
+        p3_left_on_p1 = threading.Event()
+        p2_crashed_on_p1 = threading.Event()
+        p2_crashed_on_p4 = threading.Event()
+
+        def on_p1_left(dead_id: str) -> None:
+            left_events_p1.append(dead_id)
+            if dead_id == "peer0003":
+                p3_left_on_p1.set()
+            elif dead_id == "peer0002":
+                p2_crashed_on_p1.set()
+
+        def on_p4_left(dead_id: str) -> None:
+            left_events_p4.append(dead_id)
+            if dead_id == "peer0002":
+                p2_crashed_on_p4.set()
+
+        monitors = [
+            HeartbeatMonitor(
+                sock,
+                tables[idx],
+                heartbeat_interval=0.05,
+                peer_timeout=0.25,
+                sweep_interval=0.04,
+                auto_start=True,
+            )
+            for idx, sock in enumerate((sock_1, sock_2, sock_3, sock_4))
+        ]
+        try:
+            monitors[0].subscribe_on_peer_left(on_p1_left)
+            monitors[3].subscribe_on_peer_left(on_p4_left)
+
+            for disc in discoveries:
+                disc.discover(broadcast=True)
+
+            for ev in all_discovered:
+                assert ev.wait(timeout=2.0)
+
+            # Let several heartbeat cycles pass; all 4 peers must remain active
+            time.sleep(0.32)
+            for tbl in tables:
+                assert len(tbl.get_active_peers()) == 3
+
+            # Peer 3 leaves gracefully via LEAVE (0x04)
+            monitors[2].send_leave(reason="user quit", wait=True)
+            monitors[2].stop()
+            sock_3.close()
+            assert p3_left_on_p1.wait(timeout=1.5)
+            assert "peer0003" not in tables[0]
+
+            # Peer 2 crashes abruptly without LEAVE -> heartbeat timeout triggers on_peer_left
+            monitors[1].stop()
+            sock_2.close()
+            assert p2_crashed_on_p1.wait(timeout=2.0)
+            assert p2_crashed_on_p4.wait(timeout=2.0)
+            assert "peer0002" not in tables[0]
+            assert "peer0002" not in tables[3]
+            assert [p.peer_id for p in tables[0].get_active_peers()] == ["peer0004"]
+            assert [p.peer_id for p in tables[3].get_active_peers()] == ["peer0001"]
+            assert left_events_p1.count("peer0002") == 1
+            assert left_events_p4.count("peer0002") == 1
+        finally:
+            for mon in monitors:
+                mon.stop()
+
 
 
