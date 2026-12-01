@@ -3,9 +3,12 @@
 import socket
 import struct
 import threading
+import time
 
 import pytest
 
+from src.membership.discovery import PeerDiscovery
+from src.membership.peer_table import PeerInfo, PeerTable
 from src.protocol.constants import (
     ACK_TIMEOUT,
     CHUNK_SIZE,
@@ -317,4 +320,121 @@ def test_reliable_udp_retry_exhaustion_and_malformed_datagram() -> None:
         assert peer_a.wait_for_ack(valid_seq, timeout=2.0)
         assert len(valid_received) == 1
         assert valid_received[0].json_payload() == {"text": "still alive"}
+
+
+def test_peer_table_crud_and_serialization() -> None:
+    """Verify PeerTable upsert, touch, suspect, removal, and PEER_LIST serialization."""
+    table = PeerTable()
+    p1 = table.upsert_peer("peer0001", "127.0.0.1", 9001, display_name="Hassan", last_seen=10.0)
+    assert p1.address == ("127.0.0.1", 9001)
+    assert len(table) == 1
+    assert "peer0001" in table
+
+    table.upsert_peer("peer0002", "127.0.0.1", 9002, display_name="Hamza", last_seen=12.0)
+    assert len(table.get_active_peers()) == 2
+    assert len(table.get_active_peers(exclude_peer_id="peer0001")) == 1
+
+    assert table.mark_suspect("peer0002")
+    assert [p.peer_id for p in table.get_active_peers()] == ["peer0001"]
+    assert len(table.get_active_peers(include_suspect=True)) == 2
+    assert len(table.to_dict_list(exclude_peer_id="peer0001")) == 1
+
+    assert table.touch_peer("peer0002", timestamp=20.0)
+    assert len(table.get_active_peers()) == 2
+
+    removed = table.remove_peer("peer0001")
+    assert removed is not None and removed.peer_id == "peer0001"
+    assert "peer0001" not in table
+
+
+def test_peer_discovery_bootstrap_sync_independent_after_join() -> None:
+    """Verify joining via bootstrap syncs full PEER_LIST so bootstrap is not needed afterward."""
+    with (
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="peer0001") as sock_a,
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="peer0002") as sock_b,
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="peer0003") as sock_c,
+    ):
+        table_a, table_b, table_c = PeerTable(), PeerTable(), PeerTable()
+        c_joined = threading.Event()
+
+        def on_c_join(info: PeerInfo) -> None:
+            if len(table_c.get_active_peers()) >= 2:
+                c_joined.set()
+
+        disc_a = PeerDiscovery(sock_a, table_a, display_name="PeerA", advertise_host="127.0.0.1")
+        disc_b = PeerDiscovery(
+            sock_b,
+            table_b,
+            display_name="PeerB",
+            advertise_host="127.0.0.1",
+            bootstrap_addr=sock_a.local_addr,
+        )
+        disc_c = PeerDiscovery(
+            sock_c,
+            table_c,
+            display_name="PeerC",
+            advertise_host="127.0.0.1",
+            bootstrap_addr=sock_b.local_addr,
+            on_peer_joined=on_c_join,
+        )
+
+        # Peer B bootstraps via Peer A
+        disc_b.discover(broadcast=False, wait_for_bootstrap=True)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and ("peer0001" not in table_b or "peer0002" not in table_a):
+            time.sleep(0.02)
+        assert "peer0001" in table_b
+        assert "peer0002" in table_a
+
+        # Peer C bootstraps via Peer B and learns BOTH Peer B and Peer A
+        disc_c.discover(broadcast=False, wait_for_bootstrap=True)
+        assert c_joined.wait(timeout=2.0)
+        assert "peer0001" in table_c
+        assert "peer0002" in table_c
+
+        # Close bootstrap Peer B; Peer C can still communicate directly with Peer A
+        sock_b.close()
+        got_from_c = threading.Event()
+        sock_a.register_handler(MsgType.CHAT_MSG, lambda _pkt, _addr: got_from_c.set())
+        peer_a_info = table_c.get_peer("peer0001")
+        assert peer_a_info is not None
+        seq = sock_c.send_reliable(
+            Packet.from_json(MsgType.CHAT_MSG, 0, sock_c.sender_id, {"text": "direct"}),
+            peer_a_info.address,
+        )
+        assert got_from_c.wait(timeout=2.0)
+        assert sock_c.wait_for_ack(seq, timeout=2.0)
+
+
+def test_peer_discovery_port_range_broadcast_without_bootstrap() -> None:
+    """Verify PeerDiscovery discovers peers across a configured UDP port range."""
+    with (
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="peer0011") as sock_1,
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="peer0022") as sock_2,
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="peer0033") as sock_3,
+    ):
+        ports = (sock_1.port, sock_2.port, sock_3.port)
+        table_1, table_2, table_3 = PeerTable(), PeerTable(), PeerTable()
+        found_all = threading.Event()
+
+        def on_3_join(_info: PeerInfo) -> None:
+            if len(table_3.get_active_peers()) >= 2:
+                found_all.set()
+
+        PeerDiscovery(sock_1, table_1, display_name="P1", advertise_host="127.0.0.1", port_range=ports)
+        PeerDiscovery(sock_2, table_2, display_name="P2", advertise_host="127.0.0.1", port_range=ports)
+        disc_3 = PeerDiscovery(
+            sock_3,
+            table_3,
+            display_name="P3",
+            advertise_host="127.0.0.1",
+            port_range=ports,
+            broadcast_host="127.0.0.1",
+            on_peer_joined=on_3_join,
+        )
+
+        disc_3.discover(broadcast=True)
+        assert found_all.wait(timeout=2.0)
+        assert {"peer0011", "peer0022"}.issubset({p.peer_id for p in table_3.get_active_peers()})
+
 
