@@ -15,6 +15,7 @@ from src.transfer.downloader import (
     DownloadError,
     MultiSourceDownloader,
 )
+from src.transfer.fault_handler import DownloadFaultHandler
 
 _FRAGMENT_HEADER = struct.Struct("!32sI32sI16sHHII")
 _FRAGMENT_DATA_MAX = MAX_UDP_PAYLOAD - HEADER_SIZE - _FRAGMENT_HEADER.size
@@ -220,3 +221,72 @@ def test_multichunk_download_rejects_a_single_replica_peer() -> None:
 
     with pytest.raises(DownloadError, match="at least two distinct peers"):
         downloader.download(registry.manifest.file_id)
+
+
+class FakeHeartbeatMonitor:
+    def __init__(self) -> None:
+        self.callback = None
+
+    def subscribe_on_peer_left(self, callback) -> None:
+        self.callback = callback
+
+    def peer_left(self, peer_id: str) -> None:
+        assert self.callback is not None
+        self.callback(peer_id)
+
+
+def test_peer_left_blacklists_only_active_download_and_requeues_incomplete_chunks() -> None:
+    chunks = (b"a" * CHUNK_SIZE, b"b" * CHUNK_SIZE)
+    _downloader, registry, _transport, _chunker, sources = make_downloader(chunks)
+    monitor = FakeHeartbeatMonitor()
+    handler = DownloadFaultHandler(registry, monitor)
+    download_id = handler.begin_download(
+        registry.manifest.file_id,
+        {0: sources, 1: sources},
+    )
+    handler.next_source(download_id, 0)
+    handler.next_source(download_id, 1)
+    handler.mark_complete(download_id, 1)
+
+    monitor.peer_left("PEER0001")
+
+    assert handler.is_blacklisted(download_id, "peer0001")
+    assert handler.pending_chunks(download_id, "peer0001") == (0,)
+    assert handler.next_source(download_id, 0) == sources[1]
+    handler.finish_download(download_id)
+
+
+def test_request_timeout_fails_over_to_another_replica() -> None:
+    chunks = (b"a" * CHUNK_SIZE, b"b" * CHUNK_SIZE)
+    sources = (
+        Source("peer0001", ("127.0.0.1", 9101)),
+        Source("peer0002", ("127.0.0.1", 9102)),
+    )
+    manifest = make_manifest(chunks)
+    registry = FakeRegistry(manifest, sources)
+
+    class DropFirstPeerTransport(FakeTransport):
+        def send_reliable(self, packet, addr, wait=False, timeout=None, on_failure=None):
+            source = self.source_by_address[addr]
+            if source.peer_id == "peer0001":
+                request = packet.json_payload()
+                with self._lock:
+                    self.requests.append((source.peer_id, request["chunk_index"]))
+                return packet.seq_num
+            return super().send_reliable(packet, addr, wait, timeout, on_failure)
+
+    transport = DropFirstPeerTransport(
+        {source.address: source for source in sources}, chunks
+    )
+    handler = DownloadFaultHandler(registry, request_timeout=0.02)
+    downloader = MultiSourceDownloader(
+        transport,
+        registry,
+        FakeChunker(),
+        fault_handler=handler,
+    )
+
+    assert downloader.download(manifest.file_id) == b"".join(chunks)
+    assert handler.request_timeout == 0.02
+    assert ("peer0001", 0) in transport.requests
+    assert ("peer0002", 0) in transport.requests
