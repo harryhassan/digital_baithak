@@ -1,0 +1,433 @@
+"""Round-robin chunk placement over reliable DBP v1 UDP peers."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+import hashlib
+import struct
+import threading
+import time
+from typing import Callable, MutableMapping, Protocol, Sequence
+import uuid
+
+from src.membership.peer_table import PeerTable
+from src.protocol.constants import (
+    CHUNK_SIZE,
+    HEADER_SIZE,
+    MAX_UDP_PAYLOAD,
+    REPLICATION_FACTOR,
+    MsgType,
+)
+from src.protocol.packet import Packet
+from src.storage.chunker import ChunkData
+from src.storage.manifest import FileManifest, ManifestRegistry
+
+Address = tuple[str, int]
+_FRAGMENT_HEADER = struct.Struct("!32sI32sI16sHHII")
+_FRAGMENT_HEADER_SIZE = _FRAGMENT_HEADER.size
+_MAX_FRAGMENT_DATA = MAX_UDP_PAYLOAD - HEADER_SIZE - _FRAGMENT_HEADER_SIZE
+_MAX_PENDING_TRANSFERS = 512
+_ASSEMBLY_TTL_SECONDS = 60.0
+
+
+class ReliableTransport(Protocol):
+    """Reliable UDP interface required by the replica manager."""
+
+    sender_id: str
+
+    def register_handler(
+        self, msg_type: MsgType | None, handler: Callable[[Packet, Address], None]
+    ) -> None: ...
+
+    def send_reliable(self, packet: Packet, addr: Address) -> int: ...
+
+    def wait_for_ack(self, seq_num: int, timeout: float | None = None) -> bool: ...
+
+
+@dataclass
+class _FragmentAssembly:
+    """Fragments received for one source and transfer identifier."""
+
+    file_id: bytes
+    chunk_index: int
+    chunk_digest: bytes
+    total_length: int
+    fragment_count: int
+    created_at: float = field(default_factory=time.monotonic)
+    fragments: dict[int, tuple[int, bytes]] = field(default_factory=dict)
+
+
+class ReplicaPlacementError(RuntimeError):
+    """Raised when a file cannot be placed at its required replica count."""
+
+
+class ReplicaManager:
+    """Stripe verified file chunks and track their peer replicas.
+
+    ``chunk_store`` is an optional local persistence adapter keyed by
+    ``(file_id, chunk_index)``. The default is an in-memory store. Incoming
+    chunks are added to the manifest registry only after complete reassembly
+    and SHA-256 verification.
+    """
+
+    def __init__(
+        self,
+        transport: ReliableTransport,
+        peer_table: PeerTable,
+        manifest_registry: ManifestRegistry,
+        *,
+        replication_factor: int = REPLICATION_FACTOR,
+        chunk_store: MutableMapping[tuple[str, int], bytes] | None = None,
+        ack_timeout: float | None = None,
+    ) -> None:
+        if (
+            isinstance(replication_factor, bool)
+            or not isinstance(replication_factor, int)
+            or replication_factor < REPLICATION_FACTOR
+        ):
+            raise ValueError(f"replication_factor must be at least {REPLICATION_FACTOR}")
+        if ack_timeout is not None and ack_timeout <= 0:
+            raise ValueError("ack_timeout must be positive")
+        self._transport = transport
+        self._peer_table = peer_table
+        self._registry = manifest_registry
+        self._replication_factor = replication_factor
+        self._ack_timeout = ack_timeout
+        self.chunk_store: MutableMapping[tuple[str, int], bytes] = (
+            chunk_store if chunk_store is not None else {}
+        )
+        self._lock = threading.RLock()
+        self._assemblies: dict[tuple[str, bytes, bytes, int], _FragmentAssembly] = {}
+        self._verified_unannounced: dict[tuple[str, int], bytes] = {}
+        self._transport.register_handler(MsgType.CHUNK_STORE, self._handle_chunk_store)
+        self._transport.register_handler(MsgType.FILE_ANNOUNCE, self._handle_file_announce)
+
+    def plan_placement(self, total_chunks: int) -> dict[int, tuple[str, ...]]:
+        """Return a balanced, deterministic assignment for each chunk."""
+        if isinstance(total_chunks, bool) or not isinstance(total_chunks, int) or total_chunks < 0:
+            raise ValueError("total_chunks must be a non-negative integer")
+        if total_chunks == 0:
+            return {}
+        local_id = self._canonical_peer_id(self._transport.sender_id)
+        peer_ids = {local_id}
+        peer_ids.update(
+            self._canonical_peer_id(peer.peer_id)
+            for peer in self._peer_table.get_active_peers(exclude_peer_id=self._transport.sender_id)
+        )
+        ordered_ids = sorted(peer_ids)
+        if len(ordered_ids) < self._replication_factor:
+            raise ReplicaPlacementError(
+                f"Need {self._replication_factor} distinct active peers; found {len(ordered_ids)}"
+            )
+        if total_chunks > 1:
+            max_chunks_per_peer = total_chunks - 1
+            if total_chunks * self._replication_factor > len(ordered_ids) * max_chunks_per_peer:
+                raise ReplicaPlacementError(
+                    "Active peer count cannot meet the replica target while keeping each peer "
+                    "from holding every chunk"
+                )
+        loads = {peer_id: 0 for peer_id in ordered_ids}
+        peer_ranks = {peer_id: rank for rank, peer_id in enumerate(ordered_ids)}
+        assignments: dict[int, tuple[str, ...]] = {}
+        for chunk_index in range(total_chunks):
+            candidates = sorted(
+                ordered_ids,
+                key=lambda peer_id: (
+                    loads[peer_id],
+                    (peer_ranks[peer_id] - chunk_index) % len(ordered_ids),
+                ),
+            )
+            selected = [
+                peer_id
+                for peer_id in candidates
+                if total_chunks <= 1 or loads[peer_id] < total_chunks - 1
+            ][: self._replication_factor]
+            if len(selected) < self._replication_factor:
+                raise ReplicaPlacementError("Unable to find a valid replica placement")
+            assignments[chunk_index] = tuple(selected)
+            for peer_id in selected:
+                loads[peer_id] += 1
+        return assignments
+
+    def replicate_file(
+        self,
+        manifest: FileManifest,
+        chunks: Sequence[bytes | ChunkData],
+    ) -> dict[int, tuple[str, ...]]:
+        """Store and replicate all chunks, then reliably announce the manifest."""
+        normalized = self._validate_file_chunks(manifest, chunks)
+        assignments = self.plan_placement(len(normalized))
+        self._registry.register_manifest(manifest)
+        local_id = self._canonical_peer_id(self._transport.sender_id)
+        peers_by_id = {
+            self._canonical_peer_id(peer.peer_id): peer
+            for peer in self._peer_table.get_active_peers(exclude_peer_id=self._transport.sender_id)
+        }
+
+        for chunk_index, data in enumerate(normalized):
+            for peer_id in assignments[chunk_index]:
+                if peer_id == local_id:
+                    self.chunk_store[(manifest.file_id, chunk_index)] = data
+                else:
+                    peer = peers_by_id.get(peer_id)
+                    if peer is None:
+                        raise ReplicaPlacementError(f"Peer {peer_id} is no longer active")
+                    self._send_chunk(manifest, chunk_index, data, peer_id, peer.address)
+                self._registry.add_chunk_holder(manifest.file_id, chunk_index, peer_id)
+
+        under_replicated = any(
+            len(self._registry.get_chunk_holders(manifest.file_id, chunk_index))
+            < self._replication_factor
+            for chunk_index in range(manifest.total_chunks)
+        )
+        if under_replicated:
+            raise ReplicaPlacementError("Manifest still has chunks below the replica target")
+        self._broadcast_manifest(manifest)
+        return assignments
+
+    def get_chunk(self, file_id: str, chunk_index: int) -> bytes | None:
+        """Return a locally stored chunk, if present."""
+        with self._lock:
+            return self.chunk_store.get((file_id, chunk_index))
+
+    def _send_chunk(
+        self,
+        manifest: FileManifest,
+        chunk_index: int,
+        data: bytes,
+        peer_id: str,
+        address: Address,
+    ) -> None:
+        transfer_id = uuid.uuid4().bytes
+        chunk_digest = bytes.fromhex(manifest.chunk_hashes[chunk_index])
+        fragment_count = (len(data) + _MAX_FRAGMENT_DATA - 1) // _MAX_FRAGMENT_DATA
+        if not 1 <= fragment_count <= 0xFFFF:
+            raise ReplicaPlacementError("Chunk requires an unsupported fragment count")
+        for fragment_index in range(fragment_count):
+            offset = fragment_index * _MAX_FRAGMENT_DATA
+            fragment = data[offset : offset + _MAX_FRAGMENT_DATA]
+            envelope = _FRAGMENT_HEADER.pack(
+                bytes.fromhex(manifest.file_id),
+                chunk_index,
+                chunk_digest,
+                len(data),
+                transfer_id,
+                fragment_index,
+                fragment_count,
+                offset,
+                len(fragment),
+            )
+            packet = Packet(
+                msg_type=MsgType.CHUNK_STORE,
+                seq_num=0,
+                sender_id=self._transport.sender_id,
+                payload=envelope + fragment,
+            )
+            seq_num = self._transport.send_reliable(packet, address)
+            if not self._transport.wait_for_ack(seq_num, timeout=self._ack_timeout):
+                raise ReplicaPlacementError(
+                    f"No reliable ACK storing chunk {chunk_index} on peer {peer_id}"
+                )
+
+    def _broadcast_manifest(self, manifest: FileManifest) -> None:
+        payload = {
+            "file_id": manifest.file_id,
+            "name": manifest.filename,
+            "size": manifest.file_size,
+            "chunk_size": CHUNK_SIZE,
+            "chunk_count": manifest.total_chunks,
+            "file_sha256": manifest.file_sha256,
+            "chunk_sha256": list(manifest.chunk_hashes),
+        }
+        for peer in self._peer_table.get_active_peers(exclude_peer_id=self._transport.sender_id):
+            packet = Packet.from_json(
+                MsgType.FILE_ANNOUNCE,
+                seq_num=0,
+                sender_id=self._transport.sender_id,
+                obj=payload,
+            )
+            seq_num = self._transport.send_reliable(packet, peer.address)
+            if not self._transport.wait_for_ack(seq_num, timeout=self._ack_timeout):
+                raise ReplicaPlacementError(
+                    f"No reliable FILE_ANNOUNCE ACK from peer {peer.peer_id}"
+                )
+
+    def _handle_chunk_store(self, packet: Packet, address: Address) -> None:
+        """Collect a fragment; store and advertise only a fully verified chunk."""
+        del address
+        if packet.msg_type != MsgType.CHUNK_STORE or len(packet.payload) <= _FRAGMENT_HEADER_SIZE:
+            return
+        try:
+            (
+                file_id,
+                chunk_index,
+                chunk_digest,
+                total_length,
+                transfer_id,
+                fragment_index,
+                fragment_count,
+                fragment_offset,
+                fragment_length,
+            ) = _FRAGMENT_HEADER.unpack(packet.payload[:_FRAGMENT_HEADER_SIZE])
+        except struct.error:
+            return
+        fragment = packet.payload[_FRAGMENT_HEADER_SIZE:]
+        if (
+            HEADER_SIZE + len(packet.payload) > MAX_UDP_PAYLOAD
+            or not 1 <= total_length <= CHUNK_SIZE
+            or not 1 <= fragment_count <= 0xFFFF
+            or fragment_index >= fragment_count
+            or fragment_length != len(fragment)
+            or fragment_length > _MAX_FRAGMENT_DATA
+            or fragment_offset + fragment_length > total_length
+        ):
+            return
+        source_id = self._canonical_peer_id(packet.sender_id)
+        key = (source_id, transfer_id, file_id, chunk_index)
+        with self._lock:
+            self._expire_assemblies()
+            assembly = self._assemblies.get(key)
+            if assembly is None:
+                if len(self._assemblies) >= _MAX_PENDING_TRANSFERS:
+                    return
+                assembly = _FragmentAssembly(
+                    file_id=file_id,
+                    chunk_index=chunk_index,
+                    chunk_digest=chunk_digest,
+                    total_length=total_length,
+                    fragment_count=fragment_count,
+                )
+                self._assemblies[key] = assembly
+            elif (
+                assembly.chunk_digest != chunk_digest
+                or assembly.total_length != total_length
+                or assembly.fragment_count != fragment_count
+            ):
+                self._assemblies.pop(key, None)
+                return
+
+            previous = assembly.fragments.get(fragment_index)
+            current = (fragment_offset, fragment)
+            if previous is not None and previous != current:
+                self._assemblies.pop(key, None)
+                return
+            assembly.fragments[fragment_index] = current
+            if len(assembly.fragments) != assembly.fragment_count:
+                return
+            parts = sorted(assembly.fragments.values(), key=lambda item: item[0])
+            expected_offset = 0
+            for offset, part in parts:
+                if offset != expected_offset:
+                    self._assemblies.pop(key, None)
+                    return
+                expected_offset += len(part)
+            if expected_offset != assembly.total_length:
+                self._assemblies.pop(key, None)
+                return
+            data = b"".join(part for _, part in parts)
+            self._assemblies.pop(key, None)
+            if hashlib.sha256(data).digest() != assembly.chunk_digest:
+                return
+            file_id_hex = file_id.hex()
+            manifest = self._registry.get_manifest(file_id_hex)
+            if manifest is not None:
+                if (
+                    not 0 <= chunk_index < manifest.total_chunks
+                    or manifest.chunk_hashes[chunk_index] != assembly.chunk_digest.hex()
+                    or len(data) != min(CHUNK_SIZE, manifest.file_size - chunk_index * CHUNK_SIZE)
+                ):
+                    return
+            key = (file_id_hex, chunk_index)
+            if manifest is None:
+                if len(self._verified_unannounced) >= _MAX_PENDING_TRANSFERS and key not in self._verified_unannounced:
+                    return
+            self.chunk_store[key] = data
+            if manifest is None:
+                self._verified_unannounced[key] = assembly.chunk_digest
+            else:
+                self._registry.add_chunk_holder(
+                    file_id_hex,
+                    chunk_index,
+                    self._canonical_peer_id(self._transport.sender_id),
+                )
+
+    def _handle_file_announce(self, packet: Packet, address: Address) -> None:
+        """Validate an announced manifest and reconcile previously verified chunks."""
+        del address
+        if packet.msg_type != MsgType.FILE_ANNOUNCE:
+            return
+        try:
+            value = packet.json_payload()
+            manifest = FileManifest.from_dict(
+                {
+                    "file_id": value["file_id"],
+                    "filename": value["name"],
+                    "size": value["size"],
+                    "chunk_size": value["chunk_size"],
+                    "chunk_count": value["chunk_count"],
+                    "file_sha256": value["file_sha256"],
+                    "chunk_sha256": value["chunk_sha256"],
+                }
+            )
+            if manifest.file_id != manifest.file_sha256:
+                return
+            self._registry.register_manifest(manifest)
+            with self._lock:
+                for key, digest in list(self._verified_unannounced.items()):
+                    file_id, chunk_index = key
+                    if file_id != manifest.file_id:
+                        continue
+                    if (
+                        0 <= chunk_index < manifest.total_chunks
+                        and manifest.chunk_hashes[chunk_index] == digest.hex()
+                        and (file_id, chunk_index) in self.chunk_store
+                        and len(self.chunk_store[(file_id, chunk_index)])
+                        == min(CHUNK_SIZE, manifest.file_size - chunk_index * CHUNK_SIZE)
+                    ):
+                        self._registry.add_chunk_holder(
+                            manifest.file_id,
+                            chunk_index,
+                            self._canonical_peer_id(self._transport.sender_id),
+                        )
+                    self._verified_unannounced.pop(key, None)
+        except (KeyError, TypeError, ValueError):
+            return
+
+    def _expire_assemblies(self) -> None:
+        cutoff = time.monotonic() - _ASSEMBLY_TTL_SECONDS
+        for key, assembly in list(self._assemblies.items()):
+            if assembly.created_at < cutoff:
+                self._assemblies.pop(key, None)
+
+    @staticmethod
+    def _validate_file_chunks(
+        manifest: FileManifest,
+        chunks: Sequence[bytes | ChunkData],
+    ) -> list[bytes]:
+        if not isinstance(manifest, FileManifest):
+            raise ValueError("manifest must be a FileManifest")
+        if len(chunks) != manifest.total_chunks:
+            raise ValueError("chunk count does not match manifest")
+        normalized: list[bytes] = []
+        for index, item in enumerate(chunks):
+            if isinstance(item, ChunkData):
+                if item.index != index:
+                    raise ValueError("ChunkData indexes must be in manifest order")
+                data = item.data
+            else:
+                data = item
+            if not isinstance(data, bytes):
+                raise ValueError("chunks must contain bytes or ChunkData values")
+            expected_length = min(CHUNK_SIZE, manifest.file_size - index * CHUNK_SIZE)
+            if len(data) != expected_length:
+                raise ValueError(f"chunk {index} has an invalid length")
+            if hashlib.sha256(data).hexdigest() != manifest.chunk_hashes[index]:
+                raise ValueError(f"chunk {index} SHA-256 does not match manifest")
+            normalized.append(data)
+        if sum(map(len, normalized)) != manifest.file_size:
+            raise ValueError("chunk lengths do not match manifest file_size")
+        return normalized
+
+    @staticmethod
+    def _canonical_peer_id(peer_id: str) -> str:
+        return peer_id.rstrip("\x00").upper()
