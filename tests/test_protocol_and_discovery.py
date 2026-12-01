@@ -1,6 +1,8 @@
-"""Tests for DBP v1 protocol constants, packet codec, and peer discovery."""
+"""Tests for DBP v1 protocol constants, packet codec, reliable UDP ARQ, and peer discovery."""
 
+import socket
 import struct
+import threading
 
 import pytest
 
@@ -19,6 +21,7 @@ from src.protocol.constants import (
     MsgType,
 )
 from src.protocol.packet import Packet
+from src.protocol.reliable_udp import ReliableUDPSocket
 
 
 def test_protocol_header_constants() -> None:
@@ -146,3 +149,172 @@ def test_packet_json_payload_rejects_invalid_json() -> None:
     list_pkt = Packet.from_json(MsgType.ACK, seq_num=6, sender_id="11223344", obj=[1, 2, 3])
     with pytest.raises(ValueError, match="JSON object"):
         list_pkt.json_payload()
+
+
+def test_reliable_udp_delivery_and_ack_clears_buffer() -> None:
+    """Verify send_reliable delivers packet and clears unacked_buffer on ACK."""
+    received: list[Packet] = []
+    got_msg = threading.Event()
+
+    with (
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="aaaa1111") as peer_a,
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="bbbb2222") as peer_b,
+    ):
+        def on_chat(pkt: Packet, _addr: tuple[str, int]) -> None:
+            received.append(pkt)
+            got_msg.set()
+
+        peer_b.register_handler(MsgType.CHAT_MSG, on_chat)
+        pkt = Packet.from_json(
+            MsgType.CHAT_MSG,
+            seq_num=0,
+            sender_id=peer_a.sender_id,
+            obj={"text": "Salam Baithak"},
+        )
+        seq = peer_a.send_reliable(pkt, peer_b.local_addr)
+        assert got_msg.wait(timeout=2.0)
+        assert peer_a.wait_for_ack(seq, timeout=2.0)
+        assert seq not in peer_a.unacked_buffer
+        assert len(received) == 1
+        assert received[0].json_payload() == {"text": "Salam Baithak"}
+
+
+def test_reliable_udp_retransmits_under_packet_loss() -> None:
+    """Verify ARQ retransmits after ACK_TIMEOUT when initial datagrams are dropped."""
+    received: list[Packet] = []
+    got_msg = threading.Event()
+    send_attempts = 0
+
+    with (
+        ReliableUDPSocket(
+            host="127.0.0.1",
+            port=0,
+            sender_id="aaaa1111",
+            ack_timeout=0.05,
+            max_retries=5,
+        ) as peer_a,
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="bbbb2222") as peer_b,
+    ):
+        orig_raw_send = peer_a._raw_send
+
+        def drop_first_two(data: bytes, addr: tuple[str, int]) -> None:
+            nonlocal send_attempts
+            send_attempts += 1
+            if send_attempts <= 2:
+                return
+            orig_raw_send(data, addr)
+
+        peer_a._raw_send = drop_first_two  # type: ignore[method-assign]
+
+        def on_chat(pkt: Packet, _addr: tuple[str, int]) -> None:
+            received.append(pkt)
+            got_msg.set()
+
+        peer_b.register_handler(MsgType.CHAT_MSG, on_chat)
+        pkt = Packet.from_json(
+            MsgType.CHAT_MSG,
+            seq_num=0,
+            sender_id=peer_a.sender_id,
+            obj={"text": "Retry succeeds"},
+        )
+        seq = peer_a.send_reliable(pkt, peer_b.local_addr)
+        assert got_msg.wait(timeout=2.0)
+        assert peer_a.wait_for_ack(seq, timeout=2.0)
+        assert send_attempts >= 3
+        assert len(received) == 1
+
+
+def test_reliable_udp_duplicate_suppression_still_sends_ack() -> None:
+    """Verify duplicate packets are ACKed again without double application delivery."""
+    delivered: list[Packet] = []
+    first_delivered = threading.Event()
+
+    with ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="bbbb2222") as peer_b:
+        def on_chat(pkt: Packet, _addr: tuple[str, int]) -> None:
+            delivered.append(pkt)
+            first_delivered.set()
+
+        peer_b.register_handler(MsgType.CHAT_MSG, on_chat)
+
+        raw_sender = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        raw_sender.settimeout(2.0)
+        try:
+            dup_pkt = Packet.from_json(
+                MsgType.CHAT_MSG,
+                seq_num=77,
+                sender_id="cccc3333",
+                obj={"text": "Only once"},
+            ).pack()
+
+            raw_sender.sendto(dup_pkt, peer_b.local_addr)
+            assert first_delivered.wait(timeout=2.0)
+            ack1, _ = raw_sender.recvfrom(1024)
+            assert Packet.unpack(ack1).msg_type == MsgType.ACK
+            assert Packet.unpack(ack1).seq_num == 77
+
+            raw_sender.sendto(dup_pkt, peer_b.local_addr)
+            ack2, _ = raw_sender.recvfrom(1024)
+            assert Packet.unpack(ack2).msg_type == MsgType.ACK
+            assert Packet.unpack(ack2).seq_num == 77
+        finally:
+            raw_sender.close()
+
+        assert len(delivered) == 1
+
+
+def test_reliable_udp_retry_exhaustion_and_malformed_datagram() -> None:
+    """Verify retry exhaustion fires failure callback and malformed UDP packets are ignored."""
+    failed_seqs: list[int] = []
+    failed_event = threading.Event()
+    valid_received: list[Packet] = []
+    valid_event = threading.Event()
+
+    with (
+        ReliableUDPSocket(
+            host="127.0.0.1",
+            port=0,
+            sender_id="aaaa1111",
+            ack_timeout=0.03,
+            max_retries=2,
+        ) as peer_a,
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="bbbb2222") as peer_b,
+    ):
+        # Grab an unused port and close it so no ACK ever returns
+        sink = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        sink.bind(("127.0.0.1", 0))
+        unused_addr = sink.getsockname()
+        sink.close()
+
+        def on_fail(seq_num: int, _addr: tuple[str, int]) -> None:
+            failed_seqs.append(seq_num)
+            failed_event.set()
+
+        seq = peer_a.send_reliable(
+            Packet.from_json(MsgType.CHAT_MSG, 0, peer_a.sender_id, {"text": "lost"}),
+            unused_addr,
+            on_failure=on_fail,
+        )
+        assert failed_event.wait(timeout=2.0)
+        assert failed_seqs == [seq]
+        assert not peer_a.wait_for_ack(seq, timeout=0.5)
+
+        # Malformed datagram sent to peer_b must not crash listener
+        peer_b.register_handler(
+            MsgType.CHAT_MSG,
+            lambda pkt, _addr: (valid_received.append(pkt), valid_event.set()),
+        )
+        bad_sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            bad_sock.sendto(b"malformed-garbage", peer_b.local_addr)
+        finally:
+            bad_sock.close()
+
+        valid_seq = peer_a.send_reliable(
+            Packet.from_json(MsgType.CHAT_MSG, 0, peer_a.sender_id, {"text": "still alive"}),
+            peer_b.local_addr,
+        )
+        assert valid_event.wait(timeout=2.0)
+        assert peer_a.wait_for_ack(valid_seq, timeout=2.0)
+        assert len(valid_received) == 1
+        assert valid_received[0].json_payload() == {"text": "still alive"}
+
