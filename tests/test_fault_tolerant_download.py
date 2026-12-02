@@ -3,8 +3,11 @@
 from dataclasses import dataclass
 import hashlib
 import math
+import os
 import struct
+import tempfile
 import threading
+import time
 from typing import Sequence
 
 import pytest
@@ -12,7 +15,12 @@ import pytest
 from src.protocol.constants import CHUNK_SIZE, HEADER_SIZE, MAX_UDP_PAYLOAD, MsgType
 from src.protocol.packet import Packet
 from src.membership.peer_table import PeerTable
+from src.membership.discovery import PeerDiscovery
+from src.membership.heartbeat import HeartbeatMonitor
+from src.protocol.reliable_udp import ReliableUDPSocket
+from src.storage.chunker import FileChunker
 from src.storage.manifest import FileManifest, ManifestRegistry
+from src.storage.replica_manager import ReplicaManager
 from src.transfer.downloader import (
     DownloadError,
     MultiSourceDownloader,
@@ -376,3 +384,201 @@ def test_rereplication_does_not_advertise_unacknowledged_chunk() -> None:
     assert handler.rereplicated_chunks == []
     assert len(transport.sent) == 1
     assert handler.rereplication_errors
+
+
+class _RealFileChunkerAdapter:
+    """Adapt the storage file reassembler to the downloader's byte interface."""
+
+    def __init__(self, manifest: FileManifest) -> None:
+        self.manifest = manifest
+
+    def reassemble_file(self, chunks: Sequence[bytes]) -> bytes:
+        with tempfile.TemporaryDirectory() as directory:
+            output = os.path.join(directory, "download.bin")
+            indexed = dict(enumerate(chunks))
+            assert FileChunker.reassemble_file(
+                indexed,
+                self.manifest.total_chunks,
+                self.manifest.file_sha256,
+                output,
+            )
+            with open(output, "rb") as downloaded:
+                return downloaded.read()
+
+
+def test_four_real_udp_peers_fail_over_after_peer_crashes_mid_chunk() -> None:
+    """A partial CHUNK_DATA transfer from a crashed replica recovers via another."""
+    peer_ids = ("PEER0001", "PEER0002", "PEER0003", "PEER0004")
+    sockets = {
+        peer_id: ReliableUDPSocket(
+            host="127.0.0.1", port=0, sender_id=peer_id, ack_timeout=0.10,
+            max_retries=8,
+        )
+        for peer_id in peer_ids
+    }
+    tables = {peer_id: PeerTable() for peer_id in peer_ids}
+    discoveries: dict[str, PeerDiscovery] = {}
+    monitors: dict[str, HeartbeatMonitor] = {}
+    managers: dict[str, ReplicaManager] = {}
+    registry = ManifestRegistry()
+    source_requests: list[tuple[str, int]] = []
+    request_lock = threading.Lock()
+    crash_started = threading.Event()
+    crash_closed = threading.Event()
+    departures: list[str] = []
+    downloader: MultiSourceDownloader | None = None
+    try:
+        for peer_id, sock in sockets.items():
+            discoveries[peer_id] = PeerDiscovery(
+                sock, tables[peer_id], display_name=peer_id,
+                advertise_host="127.0.0.1", port_range=(),
+            )
+            for known_id, known_socket in sockets.items():
+                if known_id != peer_id:
+                    tables[peer_id].upsert_peer(
+                        known_id, "127.0.0.1", known_socket.port,
+                    )
+                managers[peer_id] = ReplicaManager(sock, tables[peer_id], registry)
+
+        source_path = os.path.join(tempfile.gettempdir(), "db16-integration-source.bin")
+        original = bytes((index * 31 + 17) % 256 for index in range(2_500_000))
+        with open(source_path, "wb") as source_file:
+            source_file.write(original)
+        try:
+            file_hash, chunk_data = FileChunker.split_file(source_path)
+        finally:
+            os.unlink(source_path)
+        manifest = FileManifest(
+            file_id=file_hash,
+            filename="integration-payload.bin",
+            file_size=len(original),
+            file_sha256=file_hash,
+            total_chunks=len(chunk_data),
+            chunk_hashes=[chunk.sha256 for chunk in chunk_data],
+        )
+
+        tables["PEER0001"].remove_peer("PEER0004")
+        managers["PEER0001"].replicate_file(manifest, chunk_data)
+        # Ensure every chunk has a surviving Peer 3 replica after Peer 2 exits.
+        # The ordinary R=2 placement remains distributed over Peers 1–3; this
+        # adds only missing Peer 3 copies through ReplicaManager's real wire path.
+        for chunk in chunk_data:
+            holders = registry.get_chunk_holders(file_hash, chunk.index)
+            if "PEER0003" not in holders:
+                peer3 = tables["PEER0001"].get_peer("PEER0003")
+                assert peer3 is not None
+                managers["PEER0001"]._send_chunk(
+                    manifest, chunk.index, chunk.data, "PEER0003", peer3.address,
+                )
+                registry.add_chunk_holder(file_hash, chunk.index, "PEER0003")
+        assert all(
+            "PEER0004" not in registry.get_chunk_holders(file_hash, index)
+            for index in range(manifest.total_chunks)
+        )
+
+        class _Peer4Registry:
+            def get_manifest(self, requested_file_id: str):
+                return registry.get_manifest(requested_file_id)
+
+            def get_chunk_holders(self, requested_file_id: str, chunk_index: int):
+                return tuple(
+                    peer
+                    for peer_id in registry.get_chunk_holders(requested_file_id, chunk_index)
+                    if (peer := tables["PEER0004"].get_peer(peer_id)) is not None
+                )
+
+        peer4_registry = _Peer4Registry()
+        monitors["PEER0004"] = HeartbeatMonitor(
+            sockets["PEER0004"], tables["PEER0004"], heartbeat_interval=0.05,
+            peer_timeout=0.02, sweep_interval=0.01, auto_start=False,
+            on_peer_left=departures.append,
+        )
+        fault_handler = DownloadFaultHandler(
+            peer4_registry, monitors["PEER0004"], request_timeout=0.8,
+        )
+
+        fragment_header = struct.Struct("!32sI32sI16sHHII")
+        max_data = MAX_UDP_PAYLOAD - HEADER_SIZE - fragment_header.size
+
+        def serve_chunk(peer_id: str, packet: Packet, address: tuple[str, int]) -> None:
+            if packet.msg_type != MsgType.CHUNK_REQUEST:
+                return
+            request = packet.json_payload()
+            file_id = request["file_id"]
+            chunk_index = int(request["chunk_index"])
+            with request_lock:
+                source_requests.append((peer_id, chunk_index))
+            chunk = managers[peer_id].get_chunk(file_id, chunk_index)
+            if chunk is None:
+                return
+            transfer_id = bytes.fromhex(request["transfer_id"])
+            digest = bytes.fromhex(request["chunk_sha256"])
+            fragment_count = math.ceil(len(chunk) / max_data)
+            for fragment_index in range(fragment_count):
+                offset = fragment_index * max_data
+                fragment = chunk[offset : offset + max_data]
+                envelope = fragment_header.pack(
+                    bytes.fromhex(file_id), chunk_index, digest, len(chunk),
+                    transfer_id, fragment_index, fragment_count, offset,
+                    len(fragment),
+                )
+                response = Packet(
+                    msg_type=MsgType.CHUNK_DATA, seq_num=0,
+                    sender_id=peer_id, payload=envelope + fragment,
+                )
+                if peer_id == "PEER0002":
+                    sockets[peer_id].send_unreliable(response, address)
+                    crash_started.set()
+                    sockets[peer_id].close()
+                    crash_closed.set()
+                    time.sleep(0.03)
+                    tables["PEER0004"].touch_peer("PEER0001")
+                    tables["PEER0004"].touch_peer("PEER0003")
+                    monitors["PEER0004"].sweep_once()
+                    return
+                sockets[peer_id].send_reliable(response, address)
+
+        for peer_id in ("PEER0001", "PEER0002", "PEER0003"):
+            sockets[peer_id].register_handler(
+                MsgType.CHUNK_REQUEST,
+                lambda packet, address, source_id=peer_id: serve_chunk(
+                    source_id, packet, address
+                ),
+            )
+
+        downloader = MultiSourceDownloader(
+            sockets["PEER0004"], peer4_registry, _RealFileChunkerAdapter(manifest),
+            request_timeout=0.8, response_timeout=0.8,
+            fault_handler=fault_handler,
+        )
+        result_box: list[bytes] = []
+        error_box: list[BaseException] = []
+
+        def run_download() -> None:
+            try:
+                result_box.append(downloader.download(file_hash))
+            except BaseException as exc:
+                error_box.append(exc)
+
+        download_thread = threading.Thread(target=run_download, daemon=True)
+        download_thread.start()
+        assert crash_started.wait(timeout=8), (
+            f"Peer 2 was never selected; requests={source_requests!r}, "
+            f"errors={error_box!r}, holders={registry.get_chunk_holders(file_hash, 0)!r}"
+        )
+        assert crash_closed.wait(timeout=2), "Peer 2 did not close mid-transfer"
+        download_thread.join(timeout=20)
+        assert not download_thread.is_alive(), "download did not finish after peer failover"
+        assert not error_box, f"download failed after failover: {error_box!r}"
+        assert result_box == [original]
+        assert hashlib.sha256(result_box[0]).hexdigest() == manifest.file_sha256
+        assert any(peer_id == "PEER0002" for peer_id, _ in source_requests)
+        assert any(peer_id == "PEER0003" for peer_id, _ in source_requests)
+        assert "PEER0002" in departures
+    finally:
+        if downloader is not None:
+            downloader.close()
+        for monitor in monitors.values():
+            monitor.stop()
+        for sock in sockets.values():
+            sock.close()
