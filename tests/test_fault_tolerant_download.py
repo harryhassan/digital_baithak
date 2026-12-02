@@ -11,6 +11,8 @@ import pytest
 
 from src.protocol.constants import CHUNK_SIZE, HEADER_SIZE, MAX_UDP_PAYLOAD, MsgType
 from src.protocol.packet import Packet
+from src.membership.peer_table import PeerTable
+from src.storage.manifest import FileManifest, ManifestRegistry
 from src.transfer.downloader import (
     DownloadError,
     MultiSourceDownloader,
@@ -290,3 +292,87 @@ def test_request_timeout_fails_over_to_another_replica() -> None:
     assert handler.request_timeout == 0.02
     assert ("peer0001", 0) in transport.requests
     assert ("peer0002", 0) in transport.requests
+
+
+class RecordingChunkStoreTransport:
+    sender_id = "peer0001"
+
+    def __init__(self, *, acknowledge: bool = True) -> None:
+        self.acknowledge = acknowledge
+        self.sent: list[tuple[Packet, tuple[str, int]]] = []
+
+    def send_reliable(self, packet: Packet, addr: tuple[str, int]) -> int:
+        self.sent.append((packet, addr))
+        return packet.seq_num
+
+    def wait_for_ack(self, seq_num: int, timeout: float | None = None) -> bool:
+        return self.acknowledge
+
+
+def _rereplication_fixture(*, acknowledge: bool = True):
+    chunk = b"z" * CHUNK_SIZE
+    digest = hashlib.sha256(chunk).hexdigest()
+    manifest = FileManifest(
+        file_id=digest,
+        filename="payload.bin",
+        file_size=len(chunk),
+        file_sha256=digest,
+        total_chunks=1,
+        chunk_hashes=[digest],
+        chunk_locations={0: {"peer0001", "peer0002"}},
+    )
+    registry = ManifestRegistry()
+    registry.register_manifest(manifest)
+    peers = PeerTable()
+    peers.upsert_peer("peer0002", "127.0.0.1", 9202)
+    peers.upsert_peer("peer0003", "127.0.0.1", 9203)
+    transport = RecordingChunkStoreTransport(acknowledge=acknowledge)
+    handler = DownloadFaultHandler(
+        registry,
+        local_peer_id="peer0001",
+        peer_table=peers,
+        chunk_store={(digest, 0): chunk},
+        transport=transport,
+    )
+    return handler, registry, transport, digest
+
+
+def test_peer_departure_rereplicates_local_chunk_with_dbp_fragment_envelope() -> None:
+    handler, registry, transport, file_id = _rereplication_fixture()
+
+    handler.on_peer_left("peer0002")
+
+    assert registry.get_chunk_holders(file_id, 0) == ("peer0001", "peer0003")
+    assert handler.rereplicated_chunks == [(file_id, 0, "peer0003")]
+    assert handler.rereplication_errors == []
+    assert len(transport.sent) == 2
+    transfer_ids = set()
+    reassembled = bytearray()
+    for packet, address in transport.sent:
+        assert packet.msg_type == MsgType.CHUNK_STORE
+        assert address == ("127.0.0.1", 9203)
+        assert HEADER_SIZE + len(packet.payload) <= MAX_UDP_PAYLOAD
+        envelope = _FRAGMENT_HEADER.unpack(packet.payload[: _FRAGMENT_HEADER.size])
+        assert envelope[0].hex() == file_id
+        assert envelope[1] == 0
+        assert envelope[2].hex() == file_id
+        assert envelope[3] == CHUNK_SIZE
+        transfer_ids.add(envelope[4])
+        assert envelope[6] == 2
+        assert envelope[7] == len(reassembled)
+        fragment = packet.payload[_FRAGMENT_HEADER.size :]
+        assert envelope[8] == len(fragment)
+        reassembled.extend(fragment)
+    assert len(transfer_ids) == 1
+    assert reassembled == b"z" * CHUNK_SIZE
+
+
+def test_rereplication_does_not_advertise_unacknowledged_chunk() -> None:
+    handler, registry, transport, file_id = _rereplication_fixture(acknowledge=False)
+
+    handler.on_peer_left("peer0002")
+
+    assert registry.get_chunk_holders(file_id, 0) == ("peer0001",)
+    assert handler.rereplicated_chunks == []
+    assert len(transport.sent) == 1
+    assert handler.rereplication_errors
