@@ -8,7 +8,7 @@ import pytest
 from src.protocol.constants import CHUNK_SIZE
 from src.protocol.constants import HEADER_SIZE, MAX_UDP_PAYLOAD, MsgType
 from src.protocol.packet import Packet
-from src.membership.peer_table import PeerTable
+from src.membership.peer_table import PeerInfo, PeerTable
 from src.storage.chunker import ChunkData, FileChunker
 from src.storage.manifest import FileManifest, ManifestRegistry
 from src.storage.replica_manager import ReplicaManager, ReplicaPlacementError
@@ -292,3 +292,60 @@ def test_replica_manager_rejects_impossible_full_file_striping():
 
     with pytest.raises(ReplicaPlacementError, match="peer count"):
         manager.plan_placement(3)
+
+
+def test_replica_manager_syncs_manifests_and_balanced_chunks_on_peer_join():
+    chunks = [bytes([index + 10]) * CHUNK_SIZE for index in range(4)]
+    manifest = make_sized_manifest(chunks)
+    peers = PeerTable()
+    peers.upsert_peer("OLDPEER1", "127.0.0.1", 9001)
+    joining_peer = peers.upsert_peer("NEWPEER1", "127.0.0.1", 9002)
+    transport = FakeReliableTransport("LOCAL001")
+    registry = ManifestRegistry()
+    registry.register_manifest(manifest)
+    for chunk_index, chunk in enumerate(chunks):
+        registry.add_chunk_holder(manifest.file_id, chunk_index, "LOCAL001")
+    manager = ReplicaManager(
+        transport,
+        peers,
+        registry,
+        chunk_store={(manifest.file_id, index): chunk for index, chunk in enumerate(chunks)},
+    )
+
+    transferred = manager.on_peer_joined(joining_peer)
+
+    assert transferred == {manifest.file_id: (0, 1)}
+    sent_to_joiner = [entry for entry in transport.sent if entry[1] == joining_peer.address]
+    assert sent_to_joiner[0][0].msg_type == MsgType.FILE_ANNOUNCE
+    assert sent_to_joiner[-1][0].msg_type == MsgType.FILE_ANNOUNCE
+    assert sum(packet.msg_type == MsgType.CHUNK_STORE for packet, _ in sent_to_joiner) == 4
+    assert all(
+        "NEWPEER1" in registry.get_chunk_holders(manifest.file_id, chunk_index)
+        for chunk_index in (0, 1)
+    )
+    assert all(
+        "NEWPEER1" not in registry.get_chunk_holders(manifest.file_id, chunk_index)
+        for chunk_index in (2, 3)
+    )
+    updated_announcement = sent_to_joiner[-1][0].json_payload()
+    assert updated_announcement["chunk_locations"]["0"] == ["LOCAL001", "NEWPEER1"]
+
+    receiver_transport = FakeReliableTransport("NEWPEER1")
+    receiver_registry = ManifestRegistry()
+    receiver = ReplicaManager(receiver_transport, PeerTable(), receiver_registry)
+    for packet, address in sent_to_joiner:
+        receiver_transport.deliver(packet, address)
+    assert receiver.get_chunk(manifest.file_id, 0) == chunks[0]
+    assert receiver.get_chunk(manifest.file_id, 1) == chunks[1]
+    assert receiver.get_chunk(manifest.file_id, 2) is None
+    assert receiver_registry.get_chunk_holders(manifest.file_id, 0) == (
+        "LOCAL001",
+        "NEWPEER1",
+    )
+
+    packet_count = len(transport.sent)
+    assert manager.sync_peer("NEWPEER1") == {manifest.file_id: ()}
+    assert not any(
+        packet.msg_type == MsgType.CHUNK_STORE
+        for packet, _ in transport.sent[packet_count:]
+    )
