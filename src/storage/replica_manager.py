@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import hashlib
+import json
 import struct
 import threading
 import time
 from typing import Callable, MutableMapping, Protocol, Sequence
 import uuid
 
-from src.membership.peer_table import PeerTable
+from src.membership.peer_table import PeerInfo, PeerTable
 from src.protocol.constants import (
     CHUNK_SIZE,
     HEADER_SIZE,
@@ -190,6 +191,74 @@ class ReplicaManager:
         with self._lock:
             return self.chunk_store.get((file_id, chunk_index))
 
+    def on_peer_joined(self, peer_info: PeerInfo) -> dict[str, tuple[int, ...]]:
+        """Synchronize manifests and a balanced chunk subset after discovery."""
+        peer_id = getattr(peer_info, "peer_id", None)
+        if not isinstance(peer_id, str) or not peer_id:
+            raise ValueError("peer_info must expose a non-empty peer_id")
+        return self.sync_peer(peer_id)
+
+    def sync_peer(self, peer_id: str) -> dict[str, tuple[int, ...]]:
+        """Send manifests and rebalance a share of local chunks to a new peer.
+
+        Register this method as ``PeerDiscovery(on_peer_joined=manager.on_peer_joined)``.
+        Repeated calls are safe: chunks already listed for the joining peer are skipped.
+        """
+        peer = self._peer_table.get_peer(peer_id)
+        if peer is None or peer.status != "ACTIVE":
+            raise ReplicaPlacementError(f"Peer {peer_id} is not active")
+        target_id = self._canonical_peer_id(peer_id)
+        manifest_entries = json.loads(self._registry.to_json()).get("manifests", [])
+        manifests = [FileManifest.from_dict(entry) for entry in manifest_entries]
+        if not manifests:
+            return {}
+
+        # Send metadata first so the receiver can validate and register each chunk.
+        for manifest in manifests:
+            self._send_manifest(manifest, peer.address)
+
+        active_ids = {
+            self._canonical_peer_id(active.peer_id)
+            for active in self._peer_table.get_active_peers()
+        }
+        active_ids.add(self._canonical_peer_id(self._transport.sender_id))
+        peer_count_after_join = max(1, len(active_ids))
+        transferred: dict[str, tuple[int, ...]] = {}
+
+        for manifest in manifests:
+            holders_by_chunk = {
+                index: set(manifest.chunk_locations.get(index, set()))
+                for index in range(manifest.total_chunks)
+            }
+            already_held = {
+                index for index, holders in holders_by_chunk.items() if target_id in holders
+            }
+            total_replicas = sum(len(holders) for holders in holders_by_chunk.values())
+            desired = (total_replicas + peer_count_after_join - 1) // peer_count_after_join
+            remaining = max(0, desired - len(already_held))
+            local_id = self._canonical_peer_id(self._transport.sender_id)
+            candidates = [
+                index
+                for index in range(manifest.total_chunks)
+                if index not in already_held
+                and (manifest.file_id, index) in self.chunk_store
+                and local_id in holders_by_chunk[index]
+            ]
+            candidates.sort(key=lambda index: (len(holders_by_chunk[index]), index))
+            selected = candidates[:remaining]
+            for chunk_index in selected:
+                data = self.chunk_store[(manifest.file_id, chunk_index)]
+                self._send_chunk(manifest, chunk_index, data, peer_id, peer.address)
+                self._registry.add_chunk_holder(manifest.file_id, chunk_index, target_id)
+            transferred[manifest.file_id] = tuple(selected)
+
+        # Propagate updated holder maps so all known peers share the new registry.
+        for manifest in manifests:
+            updated = self._registry.get_manifest(manifest.file_id)
+            if updated is not None:
+                self._broadcast_manifest(updated)
+        return transferred
+
     def _send_chunk(
         self,
         manifest: FileManifest,
@@ -230,7 +299,14 @@ class ReplicaManager:
                 )
 
     def _broadcast_manifest(self, manifest: FileManifest) -> None:
-        payload = {
+        payload = self._manifest_payload(manifest)
+        for peer in self._peer_table.get_active_peers(exclude_peer_id=self._transport.sender_id):
+            self._send_manifest_payload(payload, peer.address, peer.peer_id)
+
+    @staticmethod
+    def _manifest_payload(manifest: FileManifest) -> dict[str, object]:
+        """Build FILE_ANNOUNCE fields, including replica locations for join sync."""
+        return {
             "file_id": manifest.file_id,
             "name": manifest.filename,
             "size": manifest.file_size,
@@ -238,19 +314,29 @@ class ReplicaManager:
             "chunk_count": manifest.total_chunks,
             "file_sha256": manifest.file_sha256,
             "chunk_sha256": list(manifest.chunk_hashes),
+            "chunk_locations": {
+                str(index): sorted(peer_ids)
+                for index, peer_ids in sorted(manifest.chunk_locations.items())
+            },
         }
-        for peer in self._peer_table.get_active_peers(exclude_peer_id=self._transport.sender_id):
-            packet = Packet.from_json(
-                MsgType.FILE_ANNOUNCE,
-                seq_num=0,
-                sender_id=self._transport.sender_id,
-                obj=payload,
-            )
-            seq_num = self._transport.send_reliable(packet, peer.address)
-            if not self._transport.wait_for_ack(seq_num, timeout=self._ack_timeout):
-                raise ReplicaPlacementError(
-                    f"No reliable FILE_ANNOUNCE ACK from peer {peer.peer_id}"
-                )
+
+    def _send_manifest(self, manifest: FileManifest, address: Address) -> None:
+        self._send_manifest_payload(
+            self._manifest_payload(manifest), address, "joining peer"
+        )
+
+    def _send_manifest_payload(
+        self, payload: dict[str, object], address: Address, peer_id: str
+    ) -> None:
+        packet = Packet.from_json(
+            MsgType.FILE_ANNOUNCE,
+            seq_num=0,
+            sender_id=self._transport.sender_id,
+            obj=payload,
+        )
+        seq_num = self._transport.send_reliable(packet, address)
+        if not self._transport.wait_for_ack(seq_num, timeout=self._ack_timeout):
+            raise ReplicaPlacementError(f"No reliable FILE_ANNOUNCE ACK from peer {peer_id}")
 
     def _handle_chunk_store(self, packet: Packet, address: Address) -> None:
         """Collect a fragment; store and advertise only a fully verified chunk."""
@@ -367,6 +453,7 @@ class ReplicaManager:
                     "chunk_count": value["chunk_count"],
                     "file_sha256": value["file_sha256"],
                     "chunk_sha256": value["chunk_sha256"],
+                    "chunk_locations": value.get("chunk_locations", {}),
                 }
             )
             if manifest.file_id != manifest.file_sha256:
