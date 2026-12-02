@@ -52,6 +52,161 @@ def make_sized_manifest(chunks: list[bytes]) -> FileManifest:
     )
 
 
+class RoutedFakeReliableTransport(FakeReliableTransport):
+    """Route fake reliable packets to another peer's registered handlers."""
+
+    def __init__(self, sender_id: str, address: tuple[str, int]):
+        super().__init__(sender_id)
+        self.address = address
+        self.routes: dict[tuple[str, int], RoutedFakeReliableTransport] = {}
+
+    def send_reliable(self, packet, address):
+        seq_num = super().send_reliable(packet, address)
+        receiver = self.routes.get(address)
+        if receiver is not None:
+            receiver.deliver(packet, self.address)
+        return seq_num
+
+
+def make_routed_cluster(peer_ids: list[str]):
+    addresses = {
+        peer_id: ("127.0.0.1", 9100 + index)
+        for index, peer_id in enumerate(peer_ids)
+    }
+    transports = {
+        peer_id: RoutedFakeReliableTransport(peer_id, addresses[peer_id])
+        for peer_id in peer_ids
+    }
+    for transport in transports.values():
+        transport.routes = {
+            addresses[peer_id]: peer_transport
+            for peer_id, peer_transport in transports.items()
+            if peer_transport is not transport
+        }
+
+    peer_tables = {}
+    registries = {}
+    managers = {}
+    for peer_id in peer_ids:
+        peer_table = PeerTable()
+        for other_id in peer_ids:
+            if other_id != peer_id:
+                peer_table.upsert_peer(other_id, *addresses[other_id])
+        registry = ManifestRegistry()
+        peer_tables[peer_id] = peer_table
+        registries[peer_id] = registry
+        managers[peer_id] = ReplicaManager(transports[peer_id], peer_table, registry)
+    return addresses, transports, peer_tables, registries, managers
+
+
+def make_2_5_mib_source(tmp_path):
+    source = tmp_path / "2_5_mib.bin"
+    file_size = 2_621_440
+    source.write_bytes(bytes(range(256)) * (file_size // 256))
+    file_sha256, chunks = FileChunker.split_file(str(source))
+    return source, file_sha256, chunks
+
+
+def make_manifest_for_file(source, file_sha256, chunks):
+    return FileManifest(
+        file_id=file_sha256,
+        filename=source.name,
+        file_size=source.stat().st_size,
+        file_sha256=file_sha256,
+        total_chunks=len(chunks),
+        chunk_hashes=[chunk.sha256 for chunk in chunks],
+    )
+
+
+def test_2_5_mib_file_splits_into_40_64_kib_chunks(tmp_path):
+    source, file_sha256, chunks = make_2_5_mib_source(tmp_path)
+
+    assert source.stat().st_size == 2_621_440
+    assert file_sha256 == hashlib.sha256(source.read_bytes()).hexdigest()
+    assert len(chunks) == 40
+    assert [chunk.index for chunk in chunks] == list(range(40))
+    assert all(len(chunk.data) == CHUNK_SIZE for chunk in chunks)
+    assert all(chunk.sha256 == hashlib.sha256(chunk.data).hexdigest() for chunk in chunks)
+
+
+def test_four_peer_cluster_has_two_replicas_without_full_file_peer(tmp_path):
+    source, file_sha256, chunks = make_2_5_mib_source(tmp_path)
+    peer_ids = ["PEER0001", "PEER0002", "PEER0003", "PEER0004"]
+    _, _, _, registries, managers = make_routed_cluster(peer_ids)
+    manifest = make_manifest_for_file(source, file_sha256, chunks)
+
+    managers[peer_ids[0]].replicate_file(manifest, chunks)
+
+    source_registry = registries[peer_ids[0]]
+    assert all(
+        len(source_registry.get_chunk_holders(file_sha256, index)) >= 2
+        for index in range(40)
+    )
+    peer_chunk_counts = {
+        peer_id: sum(
+            peer_id in source_registry.get_chunk_holders(file_sha256, index)
+            for index in range(40)
+        )
+        for peer_id in peer_ids
+    }
+    assert all(count < 40 for count in peer_chunk_counts.values())
+
+
+def test_fifth_peer_join_gets_manifest_and_balanced_chunk_share(tmp_path):
+    source, file_sha256, chunks = make_2_5_mib_source(tmp_path)
+    existing_ids = ["PEER0001", "PEER0002", "PEER0003", "PEER0004"]
+    addresses, transports, peer_tables, registries, managers = make_routed_cluster(existing_ids)
+    manifest = make_manifest_for_file(source, file_sha256, chunks)
+    managers[existing_ids[0]].replicate_file(manifest, chunks)
+
+    joining_id = "PEER0005"
+    joining_address = ("127.0.0.1", 9100 + len(existing_ids))
+    addresses[joining_id] = joining_address
+    joining_transport = RoutedFakeReliableTransport(joining_id, joining_address)
+    joining_transport.routes = {
+        addresses[peer_id]: transports[peer_id] for peer_id in existing_ids
+    }
+    for transport in transports.values():
+        transport.routes[joining_address] = joining_transport
+    joining_peer_table = PeerTable()
+    for peer_id in existing_ids:
+        joining_peer_table.upsert_peer(peer_id, *addresses[peer_id])
+    joining_registry = ManifestRegistry()
+    joining_manager = ReplicaManager(joining_transport, joining_peer_table, joining_registry)
+
+    for peer_table in peer_tables.values():
+        peer_table.upsert_peer(joining_id, *joining_address)
+    joining_peer = peer_tables[existing_ids[0]].get_peer(joining_id)
+    assert joining_peer is not None
+
+    managers[existing_ids[0]].on_peer_joined(joining_peer)
+    transferred_chunks = {
+        index
+        for index in range(40)
+        if joining_manager.get_chunk(file_sha256, index) is not None
+    }
+
+    received_manifest = joining_registry.get_manifest(file_sha256)
+    assert received_manifest is not None
+    assert received_manifest.filename == source.name
+    assert received_manifest.total_chunks == 40
+    assert 10 <= len(transferred_chunks) <= 22
+    assert len(transferred_chunks) < 40
+    assert all(
+        hashlib.sha256(joining_manager.get_chunk(file_sha256, index)).hexdigest()
+        == chunks[index].sha256
+        for index in transferred_chunks
+    )
+    assert all(
+        joining_id in registries[existing_ids[0]].get_chunk_holders(file_sha256, index)
+        for index in transferred_chunks
+    )
+    assert all(
+        len(registries[existing_ids[0]].get_chunk_holders(file_sha256, index)) >= 2
+        for index in range(40)
+    )
+
+
 def test_split_file_uses_64_kib_chunks_and_hashes(tmp_path):
     source = tmp_path / "source.bin"
     contents = bytes(range(256)) * (CHUNK_SIZE // 256) + b"tail"
@@ -348,159 +503,4 @@ def test_replica_manager_syncs_manifests_and_balanced_chunks_on_peer_join():
     assert not any(
         packet.msg_type == MsgType.CHUNK_STORE
         for packet, _ in transport.sent[packet_count:]
-    )
-
-
-class RoutedFakeReliableTransport(FakeReliableTransport):
-    """Route fake reliable packets to another peer's registered handlers."""
-
-    def __init__(self, sender_id: str, address: tuple[str, int]):
-        super().__init__(sender_id)
-        self.address = address
-        self.routes: dict[tuple[str, int], RoutedFakeReliableTransport] = {}
-
-    def send_reliable(self, packet, address):
-        seq_num = super().send_reliable(packet, address)
-        receiver = self.routes.get(address)
-        if receiver is not None:
-            receiver.deliver(packet, self.address)
-        return seq_num
-
-
-def make_routed_cluster(peer_ids: list[str]):
-    addresses = {
-        peer_id: ("127.0.0.1", 9100 + index)
-        for index, peer_id in enumerate(peer_ids)
-    }
-    transports = {
-        peer_id: RoutedFakeReliableTransport(peer_id, addresses[peer_id])
-        for peer_id in peer_ids
-    }
-    for transport in transports.values():
-        transport.routes = {
-            addresses[peer_id]: peer_transport
-            for peer_id, peer_transport in transports.items()
-            if peer_transport is not transport
-        }
-
-    peer_tables = {}
-    registries = {}
-    managers = {}
-    for peer_id in peer_ids:
-        peer_table = PeerTable()
-        for other_id in peer_ids:
-            if other_id != peer_id:
-                peer_table.upsert_peer(other_id, *addresses[other_id])
-        registry = ManifestRegistry()
-        peer_tables[peer_id] = peer_table
-        registries[peer_id] = registry
-        managers[peer_id] = ReplicaManager(transports[peer_id], peer_table, registry)
-    return addresses, transports, peer_tables, registries, managers
-
-
-def make_2_5_mib_source(tmp_path):
-    source = tmp_path / "2_5_mib.bin"
-    file_size = 2_621_440
-    source.write_bytes(bytes(range(256)) * (file_size // 256))
-    file_sha256, chunks = FileChunker.split_file(str(source))
-    return source, file_sha256, chunks
-
-
-def make_manifest_for_file(source, file_sha256, chunks):
-    return FileManifest(
-        file_id=file_sha256,
-        filename=source.name,
-        file_size=source.stat().st_size,
-        file_sha256=file_sha256,
-        total_chunks=len(chunks),
-        chunk_hashes=[chunk.sha256 for chunk in chunks],
-    )
-
-
-def test_2_5_mib_file_splits_into_40_64_kib_chunks(tmp_path):
-    source, file_sha256, chunks = make_2_5_mib_source(tmp_path)
-
-    assert source.stat().st_size == 2_621_440
-    assert file_sha256 == hashlib.sha256(source.read_bytes()).hexdigest()
-    assert len(chunks) == 40
-    assert [chunk.index for chunk in chunks] == list(range(40))
-    assert all(len(chunk.data) == CHUNK_SIZE for chunk in chunks)
-    assert all(chunk.sha256 == hashlib.sha256(chunk.data).hexdigest() for chunk in chunks)
-
-
-def test_four_peer_cluster_has_two_replicas_without_full_file_peer(tmp_path):
-    source, file_sha256, chunks = make_2_5_mib_source(tmp_path)
-    peer_ids = ["PEER0001", "PEER0002", "PEER0003", "PEER0004"]
-    _, _, _, registries, managers = make_routed_cluster(peer_ids)
-    manifest = make_manifest_for_file(source, file_sha256, chunks)
-
-    managers[peer_ids[0]].replicate_file(manifest, chunks)
-
-    source_registry = registries[peer_ids[0]]
-    assert all(
-        len(source_registry.get_chunk_holders(file_sha256, index)) >= 2
-        for index in range(40)
-    )
-    peer_chunk_counts = {
-        peer_id: sum(
-            peer_id in source_registry.get_chunk_holders(file_sha256, index)
-            for index in range(40)
-        )
-        for peer_id in peer_ids
-    }
-    assert all(count < 40 for count in peer_chunk_counts.values())
-
-
-def test_fifth_peer_join_gets_manifest_and_balanced_chunk_share(tmp_path):
-    source, file_sha256, chunks = make_2_5_mib_source(tmp_path)
-    existing_ids = ["PEER0001", "PEER0002", "PEER0003", "PEER0004"]
-    addresses, transports, peer_tables, registries, managers = make_routed_cluster(existing_ids)
-    manifest = make_manifest_for_file(source, file_sha256, chunks)
-    managers[existing_ids[0]].replicate_file(manifest, chunks)
-
-    joining_id = "PEER0005"
-    joining_address = ("127.0.0.1", 9100 + len(existing_ids))
-    addresses[joining_id] = joining_address
-    joining_transport = RoutedFakeReliableTransport(joining_id, joining_address)
-    joining_transport.routes = {
-        addresses[peer_id]: transports[peer_id] for peer_id in existing_ids
-    }
-    for transport in transports.values():
-        transport.routes[joining_address] = joining_transport
-    joining_peer_table = PeerTable()
-    for peer_id in existing_ids:
-        joining_peer_table.upsert_peer(peer_id, *addresses[peer_id])
-    joining_registry = ManifestRegistry()
-    joining_manager = ReplicaManager(joining_transport, joining_peer_table, joining_registry)
-
-    for peer_table in peer_tables.values():
-        peer_table.upsert_peer(joining_id, *joining_address)
-    joining_peer = peer_tables[existing_ids[0]].get_peer(joining_id)
-    assert joining_peer is not None
-
-    managers[existing_ids[0]].on_peer_joined(joining_peer)
-    transferred_chunks = {
-        index
-        for index in range(40)
-        if joining_manager.get_chunk(file_sha256, index) is not None
-    }
-
-    received_manifest = joining_registry.get_manifest(file_sha256)
-    assert received_manifest is not None
-    assert received_manifest.filename == source.name
-    assert received_manifest.total_chunks == 40
-    assert 10 <= len(transferred_chunks) <= 22
-    assert len(transferred_chunks) < 40
-    assert all(
-        hashlib.sha256(joining_manager.get_chunk(file_sha256, index)).hexdigest()
-        == chunks[index].sha256
-        for index in transferred_chunks
-    )
-    assert all(
-        joining_id in registries[existing_ids[0]].get_chunk_holders(file_sha256, index)
-        for index in transferred_chunks
-    )
-    assert all(
-        len(registries[existing_ids[0]].get_chunk_holders(file_sha256, index)) >= 2
-        for index in range(40)
     )
