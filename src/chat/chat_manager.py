@@ -35,6 +35,9 @@ class ChatManager:
         self.chat_history: list[Message] = []
 
         self.reliable_socket.register_handler(MsgType.CHAT_MSG, self._handle_chat_packet)
+        self.reliable_socket.register_handler(
+            MsgType.PRIVATE_MSG, self._handle_private_packet
+        )
 
     @property
     def local_peer_id(self) -> str:
@@ -76,6 +79,38 @@ class ChatManager:
         """Alias for :meth:`send_message` used by chat-facing callers."""
         return self.send_message(text)
 
+    def send_private_message(self, peer_id: str, text: str) -> int:
+        """Send a reliable private message only to the addressed active peer."""
+        if not peer_id:
+            raise ValueError("peer_id must not be empty")
+        if not isinstance(text, str):
+            raise TypeError("private message text must be a string")
+
+        target = next(
+            (
+                peer
+                for peer in self.peer_table.get_active_peers(
+                    exclude_peer_id=self.local_peer_id
+                )
+                if peer.peer_id == peer_id
+            ),
+            None,
+        )
+        if target is None:
+            raise ValueError(f"peer is not active: {peer_id}")
+
+        packet = Packet.from_json(
+            msg_type=MsgType.PRIVATE_MSG,
+            seq_num=0,
+            sender_id=self.local_peer_id,
+            obj={"to_peer_id": peer_id, "text": text},
+        )
+        return self.reliable_socket.send_reliable(packet, target.address)
+
+    def send_dm(self, peer_id: str, text: str) -> int:
+        """Alias for :meth:`send_private_message` for the ``/dm`` CLI command."""
+        return self.send_private_message(peer_id, text)
+
     def _handle_chat_packet(self, packet: Packet, _addr: tuple[str, int]) -> None:
         """Queue an incoming CHAT_MSG and deliver all newly contiguous messages."""
         try:
@@ -101,6 +136,31 @@ class ChatManager:
                 self.chat_history.append(ordered_message)
             if self.on_message_delivered is not None:
                 self.on_message_delivered(ordered_message)
+
+    def _handle_private_packet(
+        self, packet: Packet, _addr: tuple[str, int]
+    ) -> None:
+        """Deliver a PRIVATE_MSG only when this peer is its destination."""
+        try:
+            payload = packet.json_payload()
+            if payload.get("to_peer_id") != self.local_peer_id:
+                return
+            text = payload["text"]
+            if not isinstance(text, str) or not text:
+                return
+        except (KeyError, TypeError, ValueError):
+            return
+
+        message: Message = {
+            "sender_id": packet.sender_id,
+            "to_peer_id": self.local_peer_id,
+            "text": text,
+            "private": True,
+        }
+        with self._lock:
+            self.chat_history.append(message)
+        if self.on_message_delivered is not None:
+            self.on_message_delivered(message)
 
     def get_history(self) -> list[Message]:
         """Return a snapshot of ordered messages delivered to the UI."""

@@ -1,6 +1,32 @@
 """Tests for ordered, duplicate-free per-sender chat delivery."""
 
 from src.chat.holdback_queue import SenderFIFOQueue
+from src.chat.chat_manager import ChatManager
+from src.membership.peer_table import PeerTable
+from src.protocol.constants import MsgType
+from src.protocol.packet import Packet
+
+
+class FakeReliableSocket:
+    def __init__(self, sender_id: str = "LOCAL001") -> None:
+        self.sender_id = sender_id
+        self.handlers = {}
+        self.sent: list[tuple[Packet, tuple[str, int]]] = []
+
+    def register_handler(self, msg_type, handler) -> None:
+        self.handlers[msg_type] = handler
+
+    def send_reliable(self, packet: Packet, address: tuple[str, int]) -> int:
+        self.sent.append((packet, address))
+        return len(self.sent)
+
+
+def _peer_table() -> PeerTable:
+    table = PeerTable()
+    table.upsert_peer("LOCAL001", "127.0.0.1", 9000)
+    table.upsert_peer("PEER0001", "127.0.0.1", 9001)
+    table.upsert_peer("PEER0002", "127.0.0.1", 9002)
+    return table
 
 
 def test_out_of_order_messages_are_delivered_in_sender_order() -> None:
@@ -47,3 +73,54 @@ def test_interleaved_senders_keep_independent_fifo_streams() -> None:
     }
     assert len(delivered_by_sender["peer-a"]) == len(set(delivered_by_sender["peer-a"]))
     assert len(delivered_by_sender["peer-b"]) == len(set(delivered_by_sender["peer-b"]))
+
+
+def test_group_chat_broadcasts_to_all_active_remote_peers() -> None:
+    socket = FakeReliableSocket()
+    manager = ChatManager(socket, _peer_table())
+
+    assert manager.send_message("hello everyone") == 1
+    assert [address for _, address in socket.sent] == [
+        ("127.0.0.1", 9001),
+        ("127.0.0.1", 9002),
+    ]
+    assert all(packet.msg_type == MsgType.CHAT_MSG for packet, _ in socket.sent)
+    assert all(packet.json_payload()["message"] == "hello everyone" for packet, _ in socket.sent)
+
+
+def test_private_message_is_sent_only_to_target_and_delivered_only_to_target() -> None:
+    socket = FakeReliableSocket()
+    callbacks: list[dict] = []
+    manager = ChatManager(socket, _peer_table(), callbacks.append)
+
+    manager.send_private_message("PEER0001", "secret")
+    assert len(socket.sent) == 1
+    packet, address = socket.sent[0]
+    assert address == ("127.0.0.1", 9001)
+    assert packet.msg_type == MsgType.PRIVATE_MSG
+    assert packet.json_payload() == {"to_peer_id": "PEER0001", "text": "secret"}
+
+    unrelated = Packet.from_json(
+        MsgType.PRIVATE_MSG,
+        7,
+        "PEER0002",
+        {"to_peer_id": "OTHER001", "text": "not for local peer"},
+    )
+    manager._handle_private_packet(unrelated, ("127.0.0.1", 9002))
+    assert callbacks == []
+
+    addressed = Packet.from_json(
+        MsgType.PRIVATE_MSG,
+        8,
+        "PEER0001",
+        {"to_peer_id": "LOCAL001", "text": "secret reply"},
+    )
+    manager._handle_private_packet(addressed, ("127.0.0.1", 9001))
+    assert callbacks == [
+        {
+            "sender_id": "PEER0001",
+            "to_peer_id": "LOCAL001",
+            "text": "secret reply",
+            "private": True,
+        }
+    ]
