@@ -1,0 +1,44 @@
+sequenceDiagram
+    title Digital Baithak (DBP v1) — Peer Join, PEER_LIST Sync & Ordered Group Chat
+
+    autonumber
+    participant N as New Peer (Peer 4)
+    participant B as Bootstrap / Active Peer (Peer 1)
+    participant P2 as Existing Peer (Peer 2)
+
+    rect rgb(235, 244, 252)
+        note over N,P2: Phase 1 — Serverless Discovery & Membership Sync (DB-04)
+        N->>B: JOIN (0x01) {peer_id, display_name, host, port} [Reliable or LAN Broadcast]
+        B-->>N: ACK (0x06) [seq_num echoed]
+        Note over B: PeerTable.upsert_peer(Peer 4)
+        B->>N: PEER_LIST (0x02) {peers: [Peer 1, Peer 2, ...]}
+        N-->>B: ACK (0x06)
+        Note over N: Merges Peer 1 & Peer 2 into local PeerTable.<br/>Bootstrap peer is no longer required.
+        par Periodic Liveness & Join Sync
+            N->>P2: HEARTBEAT (0x03) [every 2.0s]
+        and
+            B->>N: FILE_ANNOUNCE (0x07) + CHUNK_STORE (0x08) [balanced chunk handoff]
+            N-->>B: ACK (0x06)
+        end
+    end
+
+    rect rgb(236, 250, 245)
+        note over N,P2: Phase 2 — Reliable Ordered Group Chat Under Packet Loss (DB-03 / DB-07 / DB-08)
+        B->>P2: CHAT_MSG (0x05) {chat_seq: 1, message: "Salam"} [ARQ seq_num=10]
+        P2-->>B: ACK (0x06) [seq_num=10]
+        Note over P2: SenderFIFOQueue(Peer1): expected=1 -> deliver immediately (expected=2)
+
+        B-xP2: CHAT_MSG (0x05) {chat_seq: 2} [Packet Lost]
+        B->>P2: CHAT_MSG (0x05) {chat_seq: 3} [Arrives out-of-order]
+        P2-->>B: ACK (0x06)
+        Note over P2: SenderFIFOQueue(Peer1): 3 > expected(2) -> buffered in holdback_buffer
+
+        Note over B: ACK_TIMEOUT (0.25s) expires for chat_seq=2 -> ReliableUDPSocket retransmits
+        B->>P2: CHAT_MSG (0x05) {chat_seq: 2} [Retransmission]
+        P2-->>B: ACK (0x06)
+        Note over P2: SenderFIFOQueue(Peer1): delivers 2 and drains buffered 3 in strict FIFO order!
+
+        B->>P2: CHAT_MSG (0x05) {chat_seq: 2} [Duplicate retransmission]
+        P2-->>B: ACK (0x06) [ACKs again so sender clears unacked_buffer]
+        Note over P2: ReliableUDPSocket.seen_packets drops duplicate -> zero duplicate UI delivery
+    end
