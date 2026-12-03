@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from pathlib import Path
+import sys
 import threading
 from typing import Iterable, TextIO
 
@@ -42,7 +43,9 @@ class PeerCLI:
         transport: ReliableUDPSocket | None = None,
         output: TextIO | None = None,
     ) -> None:
-        self.output_stream = output
+        self.output_stream = output or sys.stdout
+        self._interactive_output = output is None and bool(self.output_stream.isatty())
+        self.prompt = "db> "
         self._output_lock = threading.RLock()
         self._stopped = False
         self.shared_dir = Path(shared_dir).expanduser()
@@ -128,8 +131,11 @@ class PeerCLI:
 
     def write_line(self, message: str) -> None:
         with self._output_lock:
-            if self.output_stream is None:
-                print(message, flush=True)
+            if self._interactive_output:
+                # Clear the partially typed input, print the asynchronous
+                # notice, and restore the prompt for the next terminal input.
+                self.output_stream.write(f"\r\033[K{message}\n{self.prompt}")
+                self.output_stream.flush()
             else:
                 self.output_stream.write(message + "\n")
                 self.output_stream.flush()
@@ -137,7 +143,7 @@ class PeerCLI:
     def _interactive_lines(self) -> Iterable[str]:
         while not self._stopped:
             try:
-                yield input("db> ")
+                yield input(self.prompt)
             except EOFError:
                 return
 
