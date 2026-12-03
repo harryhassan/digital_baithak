@@ -23,8 +23,9 @@ class CommandProcessor:
     """
 
     HELP = (
-        "/peers, /share <filepath>, /files, /download <file_id> <dest_path>, "
-        "/dm <peer_id> <text>, /leave, or type a message to broadcast"
+        "/help, /status, /peers, /share <filepath>, /files, "
+        "/download <file_id> <dest_path>, /dm <peer_id> <text>, /leave, "
+        "or type a message to broadcast"
     )
 
     def __init__(
@@ -66,6 +67,8 @@ class CommandProcessor:
         try:
             if command == "/help":
                 self.output(self.HELP)
+            elif command == "/status":
+                self._show_status()
             elif command == "/peers":
                 self._show_peers()
             elif command == "/share":
@@ -85,6 +88,17 @@ class CommandProcessor:
         except (OSError, ValueError, RuntimeError) as exc:
             self.output(f"Error: {exc}")
         return True
+
+    def _show_status(self) -> None:
+        """Print a compact snapshot of the local peer's runtime state."""
+        manifest_count = len(json.loads(self.registry.to_json()).get("manifests", []))
+        self.output(
+            f"peer_id={self.chat.local_peer_id} "
+            f"udp_port={self.chat.reliable_socket.port} "
+            f"active_peers={len(self.peers.get_active_peers())} "
+            f"announced_files={manifest_count} "
+            f"ordered_chat_messages={len(self.chat.get_history())}"
+        )
 
     def _show_peers(self) -> None:
         peers = self.peers.get_active_peers()
