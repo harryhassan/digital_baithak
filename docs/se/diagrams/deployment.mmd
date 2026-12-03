@@ -1,0 +1,66 @@
+flowchart TB
+    %% Digital Baithak (DBP v1) — Decentralized 4-Peer UDP Deployment Diagram
+    %% Author: Hassan Ali (@harryhassan) | Task: DB-05 (Day 7)
+
+    subgraph LAN["LAN / Localhost UDP Fabric (DBP v1 — 20B Header !BBHII8s, Zero Central Server)"]
+        direction LR
+        BCAST(("LAN Broadcast\n255.255.255.255\nPorts 9001–9010"))
+    end
+
+    subgraph N1["Peer Node 1 (Host / Process — UDP :9001)"]
+        direction TB
+        P1_SOCK["PeerCLI + ReliableUDPSocket\nAF_INET / SOCK_DGRAM (:9001)\nARQ + Deduplication"]
+        P1_CORE["Membership & Chat\nPeerTable, PeerDiscovery, HeartbeatMonitor\nChatManager + SenderFIFOQueue"]
+        P1_DATA["Storage & Transfer\nReplicaManager (R>=2), ManifestRegistry\nMultiSourceDownloader, FaultHandler"]
+        P1_DISK[("Local Storage (:peer1)\nShared Files >= 2 MB\n64 KiB Stripped Chunks")]
+        P1_SOCK --> P1_CORE
+        P1_SOCK --> P1_DATA
+        P1_DATA --> P1_DISK
+    end
+
+    subgraph N2["Peer Node 2 (Host / Process — UDP :9002)"]
+        direction TB
+        P2_SOCK["PeerCLI + ReliableUDPSocket\nAF_INET / SOCK_DGRAM (:9002)\nARQ + Deduplication"]
+        P2_CORE["Membership & Chat\nPeerTable, PeerDiscovery, HeartbeatMonitor\nChatManager + SenderFIFOQueue"]
+        P2_DATA["Storage & Transfer\nReplicaManager (R>=2), ManifestRegistry\nMultiSourceDownloader, FaultHandler"]
+        P2_DISK[("Local Storage (:peer2)\nShared Files >= 2 MB\n64 KiB Stripped Chunks")]
+        P2_SOCK --> P2_CORE
+        P2_SOCK --> P2_DATA
+        P2_DATA --> P2_DISK
+    end
+
+    subgraph N3["Peer Node 3 (Host / Process — UDP :9003)"]
+        direction TB
+        P3_SOCK["PeerCLI + ReliableUDPSocket\nAF_INET / SOCK_DGRAM (:9003)\nARQ + Deduplication"]
+        P3_CORE["Membership & Chat\nPeerTable, PeerDiscovery, HeartbeatMonitor\nChatManager + SenderFIFOQueue"]
+        P3_DATA["Storage & Transfer\nReplicaManager (R>=2), ManifestRegistry\nMultiSourceDownloader, FaultHandler"]
+        P3_DISK[("Local Storage (:peer3)\nShared Files >= 2 MB\n64 KiB Stripped Chunks")]
+        P3_SOCK --> P3_CORE
+        P3_SOCK --> P3_DATA
+        P3_DATA --> P3_DISK
+    end
+
+    subgraph N4["Peer Node 4 (Host / Process — UDP :9004)"]
+        direction TB
+        P4_SOCK["PeerCLI + ReliableUDPSocket\nAF_INET / SOCK_DGRAM (:9004)\nARQ + Deduplication"]
+        P4_CORE["Membership & Chat\nPeerTable, PeerDiscovery, HeartbeatMonitor\nChatManager + SenderFIFOQueue"]
+        P4_DATA["Storage & Transfer\nReplicaManager (R>=2), ManifestRegistry\nMultiSourceDownloader, FaultHandler"]
+        P4_DISK[("Local Storage (:peer4)\nShared Files >= 2 MB\n64 KiB Reassembled Downloads")]
+        P4_SOCK --> P4_CORE
+        P4_SOCK --> P4_DATA
+        P4_DATA --> P4_DISK
+    end
+
+    %% Discovery via LAN Broadcast or Optional Bootstrap
+    BCAST -. "JOIN (0x01) / PEER_LIST (0x02)" .-> P1_SOCK
+    BCAST -. "JOIN (0x01) / PEER_LIST (0x02)" .-> P2_SOCK
+    BCAST -. "JOIN (0x01) / PEER_LIST (0x02)" .-> P3_SOCK
+    BCAST -. "JOIN (0x01) / PEER_LIST (0x02)" .-> P4_SOCK
+
+    %% Direct Peer-to-Peer UDP Exchanges (Zero Central Server)
+    P1_SOCK <-->|"HEARTBEAT, CHAT_MSG, PRIVATE_MSG\nFILE_ANNOUNCE, CHUNK_STORE / DATA"| P2_SOCK
+    P1_SOCK <-->|"Direct UDP Datagrams + ACK"| P3_SOCK
+    P1_SOCK <-->|"Direct UDP Datagrams + ACK"| P4_SOCK
+    P2_SOCK <-->|"CHUNK_REQUEST / CHUNK_DATA\nMid-Download Failover to Peer 3"| P4_SOCK
+    P3_SOCK <-->|"Surviving Replica Failover Transfer"| P4_SOCK
+    P2_SOCK <-->|"Re-Replication on Peer Departure"| P3_SOCK

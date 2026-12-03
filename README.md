@@ -87,3 +87,78 @@ digital_baithak/
 ├── scripts/
 └── tests/
 ```
+
+---
+
+## 4. Environment Setup & Running Tests
+
+### Prerequisites
+- **Python 3.11+** (core runtime uses Python standard library only).
+- **Testing:** `pytest`
+- **Benchmark graphs (optional, `scripts/benchmark_runner.py` only):** `matplotlib`
+
+```bash
+git clone https://github.com/harryhassan/digital_baithak.git
+cd digital_baithak
+python -m pip install pytest
+```
+
+### Run the Full Test Suite
+```bash
+python -m pytest -v
+```
+This runs the unit and localhost UDP integration tests across protocol/discovery (`tests/test_protocol_and_discovery.py`), ordered group & private chat (`tests/test_chat_ordering.py`), distributed chunking/replication (`tests/test_distributed_storage.py`), and multi-source fault-tolerant downloads (`tests/test_fault_tolerant_download.py`).
+
+---
+
+## 5. Quickstart: Running 4 Decentralized Peers (`DB-09` CLI)
+
+> **Note:** The interactive CLI entrypoint (`src/cli/app.py`, tracked under `DB-09`) wires together the already-merged `src/protocol/`, `src/membership/`, `src/chat/`, `src/storage/`, and `src/transfer/` subsystems.
+
+Open 4 separate terminals in the repository root and launch 4 peer processes on UDP ports `9001`–`9004`:
+
+```bash
+# Terminal 1 — Peer 1
+python -m src.cli.app --port 9001 --name Peer1 --shared-dir ./shared/peer1
+
+# Terminal 2 — Peer 2 (discovers via LAN broadcast or optional bootstrap)
+python -m src.cli.app --port 9002 --name Peer2 --bootstrap 127.0.0.1:9001 --shared-dir ./shared/peer2
+
+# Terminal 3 — Peer 3
+python -m src.cli.app --port 9003 --name Peer3 --bootstrap 127.0.0.1:9001 --shared-dir ./shared/peer3
+
+# Terminal 4 — Peer 4
+python -m src.cli.app --port 9004 --name Peer4 --bootstrap 127.0.0.1:9001 --shared-dir ./shared/peer4
+```
+
+On a shared LAN subnet, `--bootstrap` can be omitted to rely solely on UDP broadcast (`255.255.255.255` across ports `9001–9010`). When `--bootstrap` is used, it only exchanges initial `JOIN` / `PEER_LIST` membership; all subsequent chat, heartbeats, and chunk transfers occur directly peer-to-peer.
+
+### Interactive Terminal Commands
+| Command | Action |
+| :--- | :--- |
+| `<message text>` | Broadcast an ordered group chat message (`CHAT_MSG`) to all active peers |
+| `/peers` | List currently active peers and UDP endpoints |
+| `/share <filepath>` | Split a file (`>= 2 MB` recommended) into `64 KB` chunks, stripe across peers (`R >= 2`), and announce manifest |
+| `/files` | List announced group files, SHA-256 IDs, and chunk replica holders |
+| `/download <file_id> <dest_path>` | Fetch chunks in parallel from `>= 2` peers with automatic crash failover and SHA-256 verification |
+| `/dm <peer_id> <text>` | Send a direct 1-to-1 private message (`PRIVATE_MSG`) to a single active peer |
+| `/leave` | Broadcast `LEAVE` (`0x04`) and exit cleanly (`Ctrl+C` triggers abrupt crash detection via `HeartbeatMonitor`) |
+
+### Automated 4-Peer Demo & CN Benchmarks (`DB-16`)
+```bash
+# Automated 4-peer crash-failover demonstration
+python scripts/demo_4_peers.py
+
+# Packet-loss, multi-source throughput, and failover recovery benchmarks -> docs/cn_report/graphs/
+python -m pip install matplotlib
+python scripts/benchmark_runner.py
+```
+
+---
+
+## 6. Architecture, Protocol & SE Documentation
+- **SRS & Requirements:** [docs/se/SRS.md](docs/se/SRS.md)
+- **4+1 Architecture View:** [docs/se/ARCHITECTURE_4PLUS1.md](docs/se/ARCHITECTURE_4PLUS1.md)
+- **Wire Protocol Specification:** [docs/cn_report/PROTOCOL_SPEC.md](docs/cn_report/PROTOCOL_SPEC.md)
+- **ADRs:** [ADR-001](docs/se/ADR/ADR-001.md) (Reliable UDP), [ADR-002](docs/se/ADR/ADR-002.md) (Hybrid Membership), [ADR-003](docs/se/ADR/ADR-003.md) (FIFO Chat Hold-Back), [ADR-004](docs/se/ADR/ADR-004.md) (Distributed Storage & Fragmentation)
+- **Mermaid Diagrams:** [Use Case](docs/se/diagrams/use_case.mmd) · [Class Diagram](docs/se/diagrams/class_diagram.mmd) · [Activity](docs/se/diagrams/activity_chat_join.mmd) · [Sequence](docs/se/diagrams/sequence_join_chat.mmd) · [State](docs/se/diagrams/state_peer_chunk.mmd) · [Deployment](docs/se/diagrams/deployment.mmd)
