@@ -5,9 +5,12 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 import hashlib
 import json
+import math
+import os
 import struct
 import threading
 import time
+from pathlib import Path
 from typing import Callable, MutableMapping, Protocol, Sequence
 import uuid
 
@@ -20,7 +23,7 @@ from src.protocol.constants import (
     MsgType,
 )
 from src.protocol.packet import Packet
-from src.storage.chunker import ChunkData
+from src.storage.chunker import ChunkData, FileChunker
 from src.storage.manifest import FileManifest, ManifestRegistry
 
 Address = tuple[str, int]
@@ -190,6 +193,114 @@ class ReplicaManager:
         """Return a locally stored chunk, if present."""
         with self._lock:
             return self.chunk_store.get((file_id, chunk_index))
+
+    def seed_default_shared_files(
+        self,
+        shared_dir: str | os.PathLike[str] | None = None,
+        peer_id: str | None = None,
+        count: int = 2,
+        size_mb: float = 2.2,
+    ) -> list[FileManifest]:
+        """Load or create deterministic sample files, then replicate them.
+
+        Existing regular files at least ``size_mb`` MiB are reused first. New
+        files are created exclusively, so an existing file is never replaced.
+        Call after at least ``REPLICATION_FACTOR`` active peers are available.
+
+        ``shared_dir`` defaults to ``~/.digital_baithak/shared/<peer_id>``.
+        For convenience, a bare eight-character first argument is treated as
+        ``peer_id``, so ``seed_default_shared_files(peer_id)`` also works.
+        """
+        if (
+            isinstance(shared_dir, str)
+            and peer_id is None
+            and len(shared_dir) == 8
+            and shared_dir.isalnum()
+            and not Path(shared_dir).exists()
+        ):
+            peer_id, shared_dir = shared_dir, None
+
+        if isinstance(count, bool) or not isinstance(count, int) or count < 2:
+            raise ValueError("count must be an integer of at least 2")
+        if (
+            isinstance(size_mb, bool)
+            or not isinstance(size_mb, (int, float))
+            or not math.isfinite(float(size_mb))
+            or size_mb < 2
+        ):
+            raise ValueError("size_mb must be a finite number of at least 2")
+
+        requested_peer_id = peer_id if peer_id is not None else self._transport.sender_id
+        if not isinstance(requested_peer_id, str) or not requested_peer_id:
+            raise ValueError("peer_id must be a non-empty string")
+        resolved_peer_id = self._canonical_peer_id(requested_peer_id)
+        minimum_size = math.ceil(float(size_mb) * 1024 * 1024)
+        directory = (
+            Path(shared_dir).expanduser()
+            if shared_dir is not None
+            else Path.home() / ".digital_baithak" / "shared" / resolved_peer_id
+        )
+        directory.mkdir(parents=True, exist_ok=True)
+
+        selected_files = sorted(
+            (
+                path
+                for path in directory.iterdir()
+                if not path.is_symlink()
+                and path.is_file()
+                and path.stat().st_size >= minimum_size
+            ),
+            key=lambda path: path.name.casefold(),
+        )[:count]
+        safe_peer_id = "".join(
+            char for char in resolved_peer_id if char.isalnum() or char in "-_"
+        ) or "peer"
+        sample_index = 0
+        while len(selected_files) < count:
+            candidate = directory / f"sample_{safe_peer_id}_{sample_index + 1:02d}.bin"
+            suffix = 1
+            while candidate.exists():
+                candidate = directory / (
+                    f"sample_{safe_peer_id}_{sample_index + 1:02d}_{suffix}.bin"
+                )
+                suffix += 1
+            seed = f"digital-baithak-seed-v1:{resolved_peer_id}:{sample_index}".encode()
+            contents = hashlib.shake_256(seed).digest(minimum_size)
+            try:
+                with candidate.open("xb") as sample_file:
+                    sample_file.write(contents)
+            except FileExistsError:
+                continue
+            selected_files.append(candidate)
+            sample_index += 1
+
+        manifests: list[FileManifest] = []
+        for path in selected_files:
+            file_sha256, chunks = FileChunker.split_file(str(path))
+            current = self._registry.get_manifest(file_sha256)
+            manifest = FileManifest(
+                file_id=file_sha256,
+                filename=current.filename if current is not None else path.name,
+                file_size=path.stat().st_size,
+                file_sha256=file_sha256,
+                total_chunks=len(chunks),
+                chunk_hashes=[chunk.sha256 for chunk in chunks],
+            )
+            local_id = self._canonical_peer_id(self._transport.sender_id)
+            already_replicated = current is not None and all(
+                len(self._registry.get_chunk_holders(file_sha256, index))
+                >= self._replication_factor
+                for index in range(manifest.total_chunks)
+            ) and any(
+                local_id in self._registry.get_chunk_holders(file_sha256, index)
+                for index in range(manifest.total_chunks)
+            )
+            if already_replicated:
+                manifests.append(current)
+            else:
+                self.replicate_file(manifest, chunks)
+                manifests.append(self._registry.get_manifest(file_sha256) or manifest)
+        return manifests
 
     def on_peer_joined(self, peer_info: PeerInfo) -> dict[str, tuple[int, ...]]:
         """Synchronize manifests and a balanced chunk subset after discovery."""
