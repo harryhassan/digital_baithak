@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import shlex
 from pathlib import Path
 from typing import Callable, TextIO
@@ -59,7 +60,18 @@ class CommandProcessor:
             return True
 
         try:
-            parts = shlex.split(line)
+            # POSIX shlex treats Windows backslashes as escape characters,
+            # which silently turns ``C:\\shared\\file`` into ``C:sharedfile``.
+            # Preserve backslashes on Windows while still accepting quoted
+            # paths containing spaces.
+            parts = shlex.split(line, posix=os.name != "nt")
+            if os.name == "nt":
+                parts = [
+                    part[1:-1]
+                    if len(part) >= 2 and part[0] == part[-1] and part[0] in "\"'"
+                    else part
+                    for part in parts
+                ]
         except ValueError as exc:
             self.output(f"Invalid command: {exc}")
             return True
@@ -124,6 +136,13 @@ class CommandProcessor:
             chunk_hashes=[chunk.sha256 for chunk in chunks],
         )
         assignments = self.replicas.replicate_file(manifest, chunks)
+        # ReplicaManager's initial announce is sent before its local registry
+        # has been populated with the final holder map. Re-announce the
+        # detached, populated snapshot so joining peers can download every
+        # chunk from the advertised replica set.
+        announced = self.registry.get_manifest(file_id)
+        if announced is not None:
+            self.replicas._broadcast_manifest(announced)
         self.output(f"Shared {path.name} as {file_id} ({len(assignments)} chunks).")
 
     def _show_files(self) -> None:
