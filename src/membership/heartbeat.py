@@ -91,6 +91,8 @@ class HeartbeatMonitor:
             self._stop_event.set()
             hb_t = self._hb_thread
             sw_t = self._sweep_thread
+            self._hb_thread = None
+            self._sweep_thread = None
 
         current = threading.current_thread()
         if hb_t is not None and hb_t is not current:

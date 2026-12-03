@@ -1,5 +1,6 @@
 """Tests for DBP v1 protocol constants, packet codec, reliable UDP ARQ, and peer discovery."""
 
+import hashlib
 import socket
 import struct
 import threading
@@ -7,6 +8,7 @@ import time
 
 import pytest
 
+from src.chat.chat_manager import ChatManager
 from src.membership.discovery import PeerDiscovery
 from src.membership.heartbeat import HeartbeatMonitor
 from src.membership.peer_table import PeerInfo, PeerTable
@@ -26,6 +28,9 @@ from src.protocol.constants import (
 )
 from src.protocol.packet import Packet
 from src.protocol.reliable_udp import ReliableUDPSocket
+from src.storage.chunker import ChunkData
+from src.storage.manifest import FileManifest, ManifestRegistry
+from src.storage.replica_manager import ReplicaManager
 
 
 def test_protocol_header_constants() -> None:
@@ -536,6 +541,184 @@ def test_four_peer_discovery_heartbeats_graceful_leave_and_crash_detection() -> 
         finally:
             for mon in monitors:
                 mon.stop()
+
+
+def test_socket_cleanup_thread_shutdown_and_immediate_rebind() -> None:
+    """Verify closed sockets/monitors stop all threads and release UDP ports immediately."""
+    sock = ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="clean001", ack_timeout=0.05)
+    bound_port = sock.port
+    table = PeerTable()
+    monitor = HeartbeatMonitor(
+        sock,
+        table,
+        heartbeat_interval=0.04,
+        peer_timeout=0.2,
+        sweep_interval=0.03,
+        auto_start=True,
+    )
+
+    recv_thread = sock._recv_thread
+    retx_thread = sock._retransmit_thread
+    hb_thread = monitor._hb_thread
+    sweep_thread = monitor._sweep_thread
+    assert recv_thread is not None and recv_thread.is_alive()
+    assert retx_thread is not None and retx_thread.is_alive()
+    assert hb_thread is not None and hb_thread.is_alive()
+    assert sweep_thread is not None and sweep_thread.is_alive()
+
+    monitor.stop()
+    sock.close()
+    assert not recv_thread.is_alive()
+    assert not retx_thread.is_alive()
+    assert not hb_thread.is_alive()
+    assert not sweep_thread.is_alive()
+    assert sock.unacked_buffer == {}
+
+    with pytest.raises(RuntimeError, match="closed"):
+        sock.start()
+
+    with ReliableUDPSocket(host="127.0.0.1", port=bound_port, sender_id="clean002") as rebound:
+        assert rebound.port == bound_port
+
+    with pytest.raises(OSError):
+        ReliableUDPSocket(host="192.0.2.1", port=bound_port, sender_id="badbind1")
+
+
+def test_four_peer_cross_module_integration_and_clean_shutdown() -> None:
+    """Exercise discovery, heartbeats, ordered group chat, DM, replication, and shutdown."""
+    peer_ids = ("node0001", "node0002", "node0003", "node0004")
+    sockets = [
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id=pid, ack_timeout=0.06, max_retries=8)
+        for pid in peer_ids
+    ]
+    tables = [PeerTable() for _ in peer_ids]
+    registries = [ManifestRegistry() for _ in peer_ids]
+    monitors = [
+        HeartbeatMonitor(
+            sock,
+            tables[idx],
+            heartbeat_interval=0.06,
+            peer_timeout=0.4,
+            sweep_interval=0.05,
+            auto_start=True,
+        )
+        for idx, sock in enumerate(sockets)
+    ]
+    replicas = [
+        ReplicaManager(sockets[idx], tables[idx], registries[idx])
+        for idx in range(len(peer_ids))
+    ]
+    delivered_by_peer: list[list[dict]] = [[] for _ in peer_ids]
+    group_done = [threading.Event() for _ in peer_ids]
+    dm_for_p2 = threading.Event()
+
+    def make_cb(idx: int):
+        def _cb(msg: dict) -> None:
+            delivered_by_peer[idx].append(msg)
+            if not msg.get("private") and msg.get("text", msg.get("message")) == "hello baithak":
+                group_done[idx].set()
+            if msg.get("private") and idx == 1:
+                dm_for_p2.set()
+
+        return _cb
+
+    chats = [
+        ChatManager(sockets[idx], tables[idx], on_message_delivered=make_cb(idx))
+        for idx in range(len(peer_ids))
+    ]
+
+    bootstrap_addr = sockets[0].local_addr
+    discoveries = [
+        PeerDiscovery(
+            sockets[idx],
+            tables[idx],
+            display_name=f"Peer{idx + 1}",
+            advertise_host="127.0.0.1",
+            port_range=(),
+            bootstrap_addr=bootstrap_addr,
+            on_peer_joined=replicas[idx].on_peer_joined,
+        )
+        for idx in range(len(peer_ids))
+    ]
+
+    try:
+        # Peer 1 bootstrapping to itself must safely no-op; Peers 2-4 join via Peer 1
+        discoveries[0].discover(broadcast=False, wait_for_bootstrap=True)
+        for disc in discoveries[1:]:
+            disc.discover(broadcast=False, wait_for_bootstrap=True)
+
+        # Complete mesh introduction among Peers 2-4 using PeerDiscovery
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if all(len(tbl.get_active_peers()) == 3 for tbl in tables):
+                break
+            for disc in discoveries[1:]:
+                for target_port in (sockets[1].port, sockets[2].port, sockets[3].port):
+                    if target_port != disc.transport.port:
+                        disc.discover(
+                            bootstrap_addr=("127.0.0.1", target_port),
+                            broadcast=False,
+                            wait_for_bootstrap=True,
+                        )
+            time.sleep(0.03)
+
+        for tbl in tables:
+            assert len(tbl.get_active_peers()) == 3
+
+        chats[0].send_message("hello baithak")
+        for idx in (1, 2, 3):
+            assert group_done[idx].wait(timeout=2.0)
+
+        chats[0].send_private_message("node0002", "dm-only-p2")
+        assert dm_for_p2.wait(timeout=2.0)
+        time.sleep(0.08)
+        assert any(m.get("private") and m.get("text") == "dm-only-p2" for m in delivered_by_peer[1])
+        assert not any(m.get("private") for m in delivered_by_peer[2])
+        assert not any(m.get("private") for m in delivered_by_peer[3])
+
+        chunks = [
+            ChunkData(
+                index=idx,
+                data=bytes([65 + idx]) * CHUNK_SIZE,
+                sha256=hashlib.sha256(bytes([65 + idx]) * CHUNK_SIZE).hexdigest(),
+            )
+            for idx in range(4)
+        ]
+        whole_bytes = b"".join(chunk.data for chunk in chunks)
+        file_sha = hashlib.sha256(whole_bytes).hexdigest()
+        manifest = FileManifest(
+            file_id=file_sha,
+            filename="integration.bin",
+            file_size=len(whole_bytes),
+            file_sha256=file_sha,
+            total_chunks=len(chunks),
+            chunk_hashes=[chunk.sha256 for chunk in chunks],
+        )
+        assignments = replicas[0].replicate_file(manifest, chunks)
+        assert len(assignments) == 4
+        assert all(len(holders) >= REPLICATION_FACTOR for holders in assignments.values())
+        assert all(
+            sum(pid in holders for holders in assignments.values()) < 4
+            for pid in peer_ids
+        )
+    finally:
+        threads = [
+            t
+            for t in (
+                *(s._recv_thread for s in sockets),
+                *(s._retransmit_thread for s in sockets),
+                *(m._hb_thread for m in monitors),
+                *(m._sweep_thread for m in monitors),
+            )
+            if t is not None
+        ]
+        for mon in monitors:
+            mon.stop()
+        for sock in sockets:
+            sock.close()
+        for t in threads:
+            assert not t.is_alive()
+
 
 
 
