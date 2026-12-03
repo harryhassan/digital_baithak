@@ -28,14 +28,15 @@ import matplotlib.pyplot as plt
 
 from src.chat.chat_manager import ChatManager
 from src.membership.peer_table import PeerTable
+from src.protocol.constants import ACK_TIMEOUT, CHUNK_SIZE, MAX_RETRIES, REPLICATION_FACTOR
 from src.protocol.reliable_udp import ReliableUDPSocket
 from src.transfer.fault_handler import DownloadFaultHandler
 
 OUTPUT_DIR = REPOSITORY_ROOT / "docs" / "cn_report" / "graphs"
 CHAT_LOSS_RATES = (0.0, 0.05, 0.10, 0.20)
-CHAT_MESSAGE_COUNT = 12
+CHAT_MESSAGE_COUNT = 30
 DOWNLOAD_SIZE_BYTES = 2 * 1024 * 1024
-CHUNK_BYTES = 64 * 1024
+CHUNK_BYTES = CHUNK_SIZE
 SIMULATED_CHUNK_SERVICE_SECONDS = 0.015
 
 
@@ -59,16 +60,16 @@ def _measure_chat_loss(loss_rate: float) -> tuple[float, float]:
         host="127.0.0.1",
         port=0,
         sender_id="CHAT0001",
-        ack_timeout=0.025,
-        max_retries=6,
+        ack_timeout=ACK_TIMEOUT,
+        max_retries=MAX_RETRIES,
         simulated_loss_rate=loss_rate,
     )
     receiver = ReliableUDPSocket(
         host="127.0.0.1",
         port=0,
         sender_id="CHAT0002",
-        ack_timeout=0.025,
-        max_retries=6,
+        ack_timeout=ACK_TIMEOUT,
+        max_retries=MAX_RETRIES,
         simulated_loss_rate=loss_rate,
     )
     sender_table = PeerTable()
@@ -91,7 +92,7 @@ def _measure_chat_loss(loss_rate: float) -> tuple[float, float]:
         for sequence in range(1, CHAT_MESSAGE_COUNT + 1):
             sent_at[sequence] = time.perf_counter()
             chat_sender.send_message(f"loss={loss_rate:.0%} message={sequence}")
-            deadline = time.monotonic() + 1.5
+            deadline = time.monotonic() + ACK_TIMEOUT * (MAX_RETRIES + 1) + 0.5
             with condition:
                 while sequence not in delivered:
                     remaining = deadline - time.monotonic()
@@ -150,7 +151,7 @@ def _measure_download_throughput(source_count: int, repeats: int = 3) -> float:
             raise RuntimeError("simulated download failed whole-file integrity check")
         durations.append(time.perf_counter() - start)
     median_seconds = statistics.median(durations)
-    return DOWNLOAD_SIZE_BYTES / (1024 * 1024) / median_seconds
+    return DOWNLOAD_SIZE_BYTES / 1_000_000 / median_seconds
 
 
 def _measure_crash_recovery(trials: int = 20) -> list[float]:
@@ -214,7 +215,7 @@ def _save_throughput_graph(throughputs: Sequence[float]) -> Path:
     labels = ["1 source", "2 sources", "3 sources"]
     figure, axis = plt.subplots(figsize=(8, 4.8))
     bars = axis.bar(labels, throughputs, color=["#78909c", "#4a90a4", "#3977b8"])
-    axis.set_ylabel("Throughput (MiB/s)")
+    axis.set_ylabel("Throughput (MB/s)")
     axis.set_title(
         "Parallel Chunk Download Throughput\n"
         f"Controlled {SIMULATED_CHUNK_SERVICE_SECONDS * 1000:.0f} ms/source/chunk service delay"
@@ -246,6 +247,12 @@ def _save_recovery_graph(recovery_ms: Sequence[float]) -> Path:
 
 def run_benchmarks() -> None:
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    print(
+        "DBP v1 parameters: "
+        f"ACK_TIMEOUT={ACK_TIMEOUT}s, MAX_RETRIES={MAX_RETRIES}, "
+        f"CHUNK_SIZE={CHUNK_SIZE} bytes, R={REPLICATION_FACTOR}"
+    )
+    print(f"Chat workload: {CHAT_MESSAGE_COUNT} messages per loss rate.")
     chat_results = [_measure_chat_loss(rate) for rate in CHAT_LOSS_RATES]
     latency_ms = [result[0] for result in chat_results]
     delivery_ratios = [result[1] for result in chat_results]
@@ -262,7 +269,7 @@ def run_benchmarks() -> None:
         print(f"  loss={rate:.0%}: latency={latency:.2f} ms, delivery={ratio:.1%}")
     print("Download throughput measurements (controlled-delay model):")
     for sources, rate in zip((1, 2, 3), throughput):
-        print(f"  sources={sources}: {rate:.2f} MiB/s")
+        print(f"  sources={sources}: {rate:.2f} MB/s")
     print(
         "Peer-crash recovery (controlled-delay model): "
         f"median={statistics.median(failover):.2f} ms, "
