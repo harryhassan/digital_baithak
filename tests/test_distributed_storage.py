@@ -504,3 +504,94 @@ def test_replica_manager_syncs_manifests_and_balanced_chunks_on_peer_join():
         packet.msg_type == MsgType.CHUNK_STORE
         for packet, _ in transport.sent[packet_count:]
     )
+
+
+def assert_seed_manifests_are_replicated(registry, manifests, peer_ids):
+    for manifest in manifests:
+        stored = registry.get_manifest(manifest.file_id)
+        assert stored is not None
+        assert stored.total_chunks == manifest.total_chunks
+        assert all(
+            len(registry.get_chunk_holders(manifest.file_id, index)) >= 2
+            for index in range(manifest.total_chunks)
+        )
+        assert all(
+            sum(
+                peer_id in registry.get_chunk_holders(manifest.file_id, index)
+                for index in range(manifest.total_chunks)
+            )
+            < manifest.total_chunks
+            for peer_id in peer_ids
+        )
+
+
+def test_seed_default_shared_files_creates_deterministic_replicated_samples(
+    tmp_path, monkeypatch
+):
+    peer_ids = ["PEER0001", "PEER0002", "PEER0003"]
+    _, transports, _, registries, managers = make_routed_cluster(peer_ids)
+    monkeypatch.setattr("pathlib.Path.home", lambda: tmp_path)
+
+    manifests = managers[peer_ids[0]].seed_default_shared_files(
+        peer_ids[0], count=2, size_mb=2.0
+    )
+
+    shared_dir = tmp_path / ".digital_baithak" / "shared" / peer_ids[0]
+    files = sorted(shared_dir.iterdir())
+    assert len(manifests) == 2
+    assert len(files) == 2
+    assert all(path.stat().st_size >= 2 * 1024 * 1024 for path in files)
+    file_snapshots = {
+        path.name: (path.read_bytes(), path.stat().st_mtime_ns) for path in files
+    }
+    sent_count = len(transports[peer_ids[0]].sent)
+
+    repeated = managers[peer_ids[0]].seed_default_shared_files(
+        peer_ids[0], count=2, size_mb=2.0
+    )
+
+    assert [manifest.file_id for manifest in repeated] == [
+        manifest.file_id for manifest in manifests
+    ]
+    assert {
+        path.name: (path.read_bytes(), path.stat().st_mtime_ns)
+        for path in sorted(shared_dir.iterdir())
+    } == file_snapshots
+    assert len(transports[peer_ids[0]].sent) == sent_count
+    assert_seed_manifests_are_replicated(registries[peer_ids[0]], manifests, peer_ids)
+
+
+def test_seed_default_shared_files_reuses_existing_files_without_overwriting(
+    tmp_path,
+):
+    peer_ids = ["PEER0001", "PEER0002", "PEER0003", "PEER0004"]
+    _, transports, _, registries, managers = make_routed_cluster(peer_ids)
+    shared_dir = tmp_path / "shared"
+    shared_dir.mkdir()
+    existing_file = shared_dir / "my_existing_file.bin"
+    existing_contents = bytes(range(256)) * (CHUNK_SIZE * 32 // 256)
+    existing_file.write_bytes(existing_contents)
+    original_mtime = existing_file.stat().st_mtime_ns
+
+    manifests = managers[peer_ids[0]].seed_default_shared_files(
+        shared_dir, peer_id=peer_ids[0], count=2, size_mb=2.0
+    )
+
+    assert len(manifests) == 2
+    assert any(
+        manifest.file_sha256 == hashlib.sha256(existing_contents).hexdigest()
+        for manifest in manifests
+    )
+    assert len(list(shared_dir.iterdir())) == 2
+    assert existing_file.read_bytes() == existing_contents
+    assert existing_file.stat().st_mtime_ns == original_mtime
+    assert_seed_manifests_are_replicated(registries[peer_ids[0]], manifests, peer_ids)
+
+    sent_count = len(transports[peer_ids[0]].sent)
+    managers[peer_ids[0]].seed_default_shared_files(
+        shared_dir, peer_id=peer_ids[0], count=2, size_mb=2.0
+    )
+    assert existing_file.read_bytes() == existing_contents
+    assert existing_file.stat().st_mtime_ns == original_mtime
+    assert len(list(shared_dir.iterdir())) == 2
+    assert len(transports[peer_ids[0]].sent) == sent_count
