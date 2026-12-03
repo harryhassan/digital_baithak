@@ -86,9 +86,17 @@ class PeerDiscovery:
                     continue
 
         target_bootstrap = bootstrap_addr or self.bootstrap_addr
-        if target_bootstrap is not None:
+        self_addrs = {
+            self.transport.local_addr,
+            (self.advertise_host, self.transport.port),
+            ("127.0.0.1", self.transport.port),
+        }
+        if target_bootstrap is not None and target_bootstrap not in self_addrs:
             pkt = Packet.from_json(MsgType.JOIN, 0, self.peer_id, join_payload)
-            self.transport.send_reliable(pkt, target_bootstrap, wait=wait_for_bootstrap)
+            try:
+                self.transport.send_reliable(pkt, target_bootstrap, wait=wait_for_bootstrap)
+            except (OSError, RuntimeError):
+                pass
 
     def _refresh_liveness(self, packet: Packet, _addr: Address) -> None:
         if packet.sender_id and packet.sender_id != self.peer_id:
@@ -150,7 +158,10 @@ class PeerDiscovery:
             self.peer_id,
             {"peers": peers_snapshot},
         )
-        self.transport.send_reliable(reply, (peer_host, raw_port))
+        try:
+            self.transport.send_reliable(reply, (peer_host, raw_port))
+        except (OSError, RuntimeError):
+            pass
 
     def _handle_peer_list(self, packet: Packet, addr: Address) -> None:
         try:

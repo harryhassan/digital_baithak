@@ -52,17 +52,21 @@ class ReliableUDPSocket:
         self._max_seen_packets: int = max_seen_packets
 
         self._sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        if hasattr(socket, "SIO_UDP_CONNRESET"):
-            try:
-                self._sock.ioctl(socket.SIO_UDP_CONNRESET, False)
-            except OSError:
-                pass
-        self._sock.bind((host, port))
-        self._sock.settimeout(0.1)
+        try:
+            self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            if hasattr(socket, "SIO_UDP_CONNRESET"):
+                try:
+                    self._sock.ioctl(socket.SIO_UDP_CONNRESET, False)
+                except OSError:
+                    pass
+            self._sock.bind((host, port))
+            self._sock.settimeout(0.1)
+            bound_host, bound_port = self._sock.getsockname()
+        except Exception:
+            self._sock.close()
+            raise
 
-        bound_host, bound_port = self._sock.getsockname()
         self.host: str = bound_host
         self.port: int = bound_port
 
@@ -120,12 +124,16 @@ class ReliableUDPSocket:
             self._stop_event.set()
             for evt in self._ack_events.values():
                 evt.set()
+            self._ack_events.clear()
+            self.unacked_buffer.clear()
             try:
                 self._sock.close()
             except OSError:
                 pass
             recv_t = self._recv_thread
             retx_t = self._retransmit_thread
+            self._recv_thread = None
+            self._retransmit_thread = None
 
         current = threading.current_thread()
         if recv_t is not None and recv_t is not current:
@@ -164,6 +172,8 @@ class ReliableUDPSocket:
             raise ValueError(
                 f"Datagram size {len(data)} exceeds MAX_UDP_PAYLOAD ({MAX_UDP_PAYLOAD})"
             )
+        if self._closed:
+            return
         if self.simulated_loss_rate > 0.0 and random.random() < self.simulated_loss_rate:
             return
         try:
