@@ -1,0 +1,7 @@
+# Local-only AI instructions (kept locally, hidden from repo)
+AGENTS.md
+
+# Python caches
+__pycache__/
+*.py[cod]
+.pytest_cache/
