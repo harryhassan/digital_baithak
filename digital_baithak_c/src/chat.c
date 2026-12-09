@@ -42,7 +42,9 @@ int db_chat_init(DbChat *chat, DbTransport *transport, DbPeerTable *peers,
     return db_transport_register(transport, DB_CHAT_MSG, db_chat_handle, chat) &&
         db_transport_register(transport, DB_CHAT_SYNC, db_chat_handle, chat) &&
         db_transport_register(transport, DB_PRIVATE_MSG, db_chat_handle, chat) &&
-        db_transport_register(transport, DB_JOIN, db_chat_handle, chat);
+        db_transport_register(transport, DB_JOIN, db_chat_handle, chat) &&
+        db_transport_register(transport, DB_PEER_LIST, db_chat_handle, chat) &&
+        db_transport_register(transport, DB_ID_ASSIGN, db_chat_handle, chat);
 }
 
 void db_chat_free(DbChat *chat) {
@@ -70,6 +72,18 @@ static uint32_t send_text(DbChat *chat, uint16_t type, const char *recipient,
     }
     if (used >= sizeof(payload)) return 0;
     return db_transport_send(chat->transport, type, payload, used, address, 1);
+}
+
+static int send_chat_sync(DbChat *chat, const struct sockaddr_in *address, int request) {
+    char payload[96];
+    uint32_t baseline;
+    size_t used;
+    EnterCriticalSection(&chat->lock);
+    baseline = chat->next_chat_sequence - 1;
+    LeaveCriticalSection(&chat->lock);
+    used = (size_t)snprintf(payload, sizeof(payload),
+        "{\"chat_seq\":%u,\"request\":%d}", baseline, request ? 1 : 0);
+    return db_transport_send(chat->transport, DB_CHAT_SYNC, payload, used, address, 1) != 0;
 }
 
 uint32_t db_chat_send(DbChat *chat, const char *text) {
@@ -124,9 +138,56 @@ int db_chat_handle(void *context, const DbPacket *packet, const struct sockaddr_
     memcpy(json, packet->payload, packet->payload_size);
     json[packet->payload_size] = 0;
 
+    if (packet->type == DB_ID_ASSIGN) {
+        if (!db_json_string(json, packet->payload_size, "peer_id", peer_id, sizeof(peer_id))) return 0;
+        EnterCriticalSection(&chat->transport->lock);
+        strncpy(chat->transport->id, peer_id, sizeof(chat->transport->id) - 1);
+        chat->transport->id[sizeof(chat->transport->id) - 1] = 0;
+        LeaveCriticalSection(&chat->transport->lock);
+        return 1;
+    }
+
+    if (packet->type == DB_PEER_LIST) {
+        size_t cursor = 0, item_size;
+        const char *item;
+        DbPeer self;
+        int have_self = db_peer_find(chat->peers, chat->transport->id, &self);
+        while (db_json_array_item(json, packet->payload_size, "peers", &cursor, &item, &item_size)) {
+            char object[512], id[16], host[64];
+            uint64_t port;
+            if (item_size >= sizeof(object)) return 0;
+            memcpy(object, item, item_size); object[item_size] = 0;
+            if (!db_json_string(object, item_size, "peer_id", id, sizeof(id)) ||
+                !db_json_string(object, item_size, "host", host, sizeof(host)) ||
+                !db_json_uint(object, item_size, "port", &port) || !port || port > 65535) return 0;
+            if (!_stricmp(chat->transport->id, "00") && have_self &&
+                port == self.port && !_stricmp(host, self.host)) {
+                EnterCriticalSection(&chat->transport->lock);
+                strncpy(chat->transport->id, id, sizeof(chat->transport->id) - 1);
+                chat->transport->id[sizeof(chat->transport->id) - 1] = 0;
+                LeaveCriticalSection(&chat->transport->lock);
+            }
+        }
+        cursor = 0;
+        while (db_json_array_item(json, packet->payload_size, "peers", &cursor, &item, &item_size)) {
+            char object[512], id[16], host[64];
+            uint64_t port;
+            struct sockaddr_in target;
+            if (item_size >= sizeof(object)) return 0;
+            memcpy(object, item, item_size); object[item_size] = 0;
+            if (!db_json_string(object, item_size, "peer_id", id, sizeof(id)) ||
+                !db_json_string(object, item_size, "host", host, sizeof(host)) ||
+                !db_json_uint(object, item_size, "port", &port) || !port || port > 65535) return 0;
+            if (!_stricmp(id, chat->transport->id)) continue;
+            memset(&target, 0, sizeof(target));
+            target.sin_family = AF_INET; target.sin_addr.s_addr = inet_addr(host);
+            target.sin_port = htons((u_short)port);
+            if (!send_chat_sync(chat, &target, 1)) return 0;
+        }
+        return 1;
+    }
+
     if (packet->type == DB_JOIN) {
-        size_t used;
-        uint32_t baseline;
         struct sockaddr_in target;
         uint64_t port;
         if (!db_json_string(json, packet->payload_size, "peer_id", peer_id, sizeof(peer_id)) ||
@@ -134,24 +195,25 @@ int db_chat_handle(void *context, const DbPacket *packet, const struct sockaddr_
             !db_json_uint(json, packet->payload_size, "port", &port) || !port || port > 65535)
             return 0;
         if (!_stricmp(peer_id, "00") || !_stricmp(peer_id, chat->transport->id)) return 1;
-        EnterCriticalSection(&chat->lock);
-        baseline = chat->next_chat_sequence - 1;
-        LeaveCriticalSection(&chat->lock);
         memset(&target, 0, sizeof(target));
         target.sin_family = AF_INET; target.sin_addr.s_addr = inet_addr(host);
         target.sin_port = htons((u_short)port);
-        used = (size_t)snprintf(json, sizeof(json), "{\"chat_seq\":%u}", baseline);
-        return db_transport_send(chat->transport, DB_CHAT_SYNC, json, used, &target, 1) != 0;
+        return send_chat_sync(chat, &target, 1);
     }
 
     if (packet->type == DB_CHAT_SYNC) {
         DbChatMessage *ready[256];
         size_t count = 0, i;
+        uint64_t request = 1;
         if (!db_json_uint(json, packet->payload_size, "chat_seq", &order) || order > 0xffffffffu) return 0;
+        if (db_json_uint(json, packet->payload_size, "request", &request) && request > 1) return 0;
         EnterCriticalSection(&chat->lock);
         stream = stream_for(chat, packet->sender);
         if (!stream) { LeaveCriticalSection(&chat->lock); return 0; }
-        if (stream->synchronized) { LeaveCriticalSection(&chat->lock); return 1; }
+        if (stream->synchronized) {
+            LeaveCriticalSection(&chat->lock);
+            return !request || send_chat_sync(chat, from, 0);
+        }
         stream->next_sequence = (uint32_t)order + 1;
         if (!stream->next_sequence) stream->next_sequence = 1;
         stream->synchronized = 1;
@@ -169,6 +231,7 @@ int db_chat_handle(void *context, const DbPacket *packet, const struct sockaddr_
         }
         LeaveCriticalSection(&chat->lock);
         for (i = 0; i < count; ++i) { deliver_one(chat, ready[i]); free(ready[i]); }
+        if (request && !send_chat_sync(chat, from, 0)) return 0;
         return 1;
     }
 

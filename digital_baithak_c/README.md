@@ -25,7 +25,7 @@ build\Release\digital_baithak.exe --name Bob --port 9002 --bootstrap 192.168.1.2
 
 On first launch, approve the Windows permission prompt. The app adds an inbound UDP rule for ports 9001–9010, limited to your local subnet. Discovery uses each adapter’s subnet broadcast and briefly probes small subnets when Wi-Fi drops broadcasts. If you declined permission, run `DigitalBaithak.exe --allow-network` as administrator to retry. Both laptops must share a reachable LAN; router client isolation blocks peer traffic. Internet-wide connectivity is not supported.
 
-The peer list supports 255 IDs; `00` means unassigned. People search by display name in the left panel. Click a name for direct chat or **The Fireside** for group chat. No group creation exists. Share files by clicking **Share file** or dragging files into the window. Sharing needs at least three online peers. Use **Files** to browse announced files; download with `/download <file-id> <destination-path>`.
+The peer list supports 255 IDs; `00` means unassigned. People search by display name in the left panel. Click a name for direct chat or **The Fireside** for group chat. No group creation exists. Share files by clicking **Share file** or dragging files into the window. Sharing needs at least three online peers. On other laptops, click **Files**, select an announced file, then **Download to shared folder**. The app reconstructs it in `shared` beside the executable; replica chunks stay under `chunks` beside the executable.
 
 ## Storage and protocol
 

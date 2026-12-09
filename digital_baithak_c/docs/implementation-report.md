@@ -35,11 +35,11 @@ Latest run passed all five tests. Test runtimes vary with UDP scheduling; chart 
 
 | Test | What it covers | Latest observed run |
 | --- | --- | ---: |
-| `protocol` | Header encode/decode and validation | 0.04 s |
-| `storage` | Hashing, splitting, assembly | 0.03 s |
-| `network` | Membership, group/DM, late join and ordering | 1.04 s |
+| `protocol` | Header encode/decode and validation | 0.02 s |
+| `storage` | Hashing, splitting, assembly | 0.05 s |
+| `network` | Membership, two-way group/DM, late join and ordering | 1.30 s |
 | `discovery` | Simultaneous unassigned peers, stable ID assignment and duplicate JOINs | 0.65 s |
-| `transfer` | Four peers, eight 2 MiB files, crash recovery and redistribution | 11.78 s |
+| `transfer` | Four peers, eight 2 MiB files, crash recovery and redistribution | 14.05 s |
 
 One direct crash-recovery run completed a 2 MiB output in 3.80 s using two providers. This includes local chunks and network retrieval; it is end-to-end completion time, not raw network throughput. The full transfer test also includes heartbeat expiry and replica redistribution.
 

@@ -6,6 +6,8 @@ static volatile LONG delivered;
 static volatile LONG departed;
 static volatile LONG late_message;
 static volatile LONG late_old_message;
+static volatile LONG bob_group_reply;
+static volatile LONG late_group_deliveries;
 static char reordered_messages[8];
 
 static void on_message(void *context, const DbChatMessage *message) {
@@ -18,6 +20,10 @@ static void on_message(void *context, const DbChatMessage *message) {
         InterlockedIncrement(&late_message);
     if (message->private_message && !strcmp(message->text, "secret"))
         InterlockedIncrement(&delivered);
+    if (!is_late_peer && !message->private_message && !strcmp(message->text, "Bob reply"))
+        InterlockedIncrement(&bob_group_reply);
+    if (!is_late_peer && !message->private_message && !strcmp(message->text, "from Cara"))
+        InterlockedIncrement(&late_group_deliveries);
     if (!strcmp(message->sender, "FE")) {
         if (!strcmp(message->text, "first")) strcat(reordered_messages, "1");
         if (!strcmp(message->text, "second")) strcat(reordered_messages, "2");
@@ -92,6 +98,9 @@ int main(void) {
     assert(db_chat_dm(&alice_chat, bob.id, "secret") != 0);
     for (i = 0; i < 40 && delivered < 2; ++i) Sleep(50);
     assert(delivered == 2);
+    assert(db_chat_send(&bob_chat, "Bob reply") != 0);
+    for (i = 0; i < 40 && bob_group_reply < 1; ++i) Sleep(50);
+    assert(bob_group_reply == 1);
 
     assert(db_transport_open(&late, "127.0.0.1", 0, "00"));
     late_port = port_of(&late);
@@ -101,6 +110,13 @@ int main(void) {
         "Cara", "127.0.0.1", late_port, &bootstrap, on_left, NULL, NULL));
     for (i = 0; i < 100 && late_peers.count < 3; ++i) Sleep(50);
     assert(late_peers.count == 3);
+    for (i = 0; i < 100; ++i) {
+        DbPeer view[DB_PEER_CAP];
+        if (db_peer_snapshot(&alice_peers, view, DB_PEER_CAP, NULL) == 3 &&
+            db_peer_snapshot(&bob_peers, view, DB_PEER_CAP, NULL) == 3) break;
+        Sleep(50);
+    }
+    assert(i < 100);
     assert(strcmp(late.id, "00") != 0 && strcmp(late.id, alice.id) != 0 &&
         strcmp(late.id, bob.id) != 0);
     Sleep(300);
@@ -109,6 +125,9 @@ int main(void) {
     for (i = 0; i < 40 && late_message < 1; ++i) Sleep(50);
     assert(late_message == 1);
     assert(late_old_message == 0);
+    assert(db_chat_send(&late_chat, "from Cara") != 0);
+    for (i = 0; i < 40 && late_group_deliveries < 2; ++i) Sleep(50);
+    assert(late_group_deliveries == 2);
 
     assert(inject_chat_packet(&late_chat, DB_CHAT_SYNC, "{\"chat_seq\":0}"));
     assert(inject_chat_packet(&late_chat, DB_CHAT_MSG,

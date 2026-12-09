@@ -35,7 +35,7 @@ Text payloads use UTF-8 JSON. `ACK` has no payload and repeats the sequence numb
 | `0x0A` | `CHUNK_DATA` | Binary fragment returned to a downloader |
 | `0x0B` | `PRIVATE_MSG` | `{to_peer_id, text}`; direct message |
 | `0x0C` | `ID_ASSIGN` | `{peer_id}`; assigns a free nonzero ID |
-| `0x0D` | `CHAT_SYNC` | `{chat_seq}`; tells a joining peer which earlier sender sequences to ignore |
+| `0x0D` | `CHAT_SYNC` | `{chat_seq, request}`; exchanges each sender’s baseline in both directions (`request: 1` asks for the other baseline; `request: 0` is the reply) |
 
 ## Reliable UDP
 
