@@ -4,7 +4,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <windows.h>
-#define DB_PEER_CAP 1024
+#define DB_PEER_CAP 255
 #define DB_FILE_CAP 128
 #define DB_CHUNK_CAP 4096
 #define DB_TEXT_CAP 4096
@@ -21,7 +21,7 @@ typedef struct { DbManifest manifest; int used; } DbStoredFile;
 typedef struct { char file_id[65]; uint32_t index; uint8_t *data; size_t size; char sha256[65]; } DbLocalChunk;
 typedef struct { int used; char file_id[65]; uint32_t index,total; uint8_t transfer_id[16],digest[32],*data,*coverage; size_t received; ULONGLONG created; } DbChunkAssembly;
 typedef struct { int used,complete; char file_id[65]; uint32_t index,total; uint8_t transfer_id[16],digest[32],*data,*coverage; size_t received; } DbDownloadSlot;
-typedef struct { DbTransport*transport; DbPeerTable*peers; char directory[MAX_PATH]; DbStoredFile files[DB_FILE_CAP]; size_t file_count; DbLocalChunk*local; size_t local_count,local_capacity; DbChunkAssembly assemblies[32]; DbDownloadSlot *downloads; CRITICAL_SECTION lock; CONDITION_VARIABLE changed; } DbStorage;
+typedef struct { DbTransport*transport; DbPeerTable*peers; char directory[MAX_PATH],chunk_directory[MAX_PATH]; DbStoredFile files[DB_FILE_CAP]; size_t file_count; DbLocalChunk*local; size_t local_count,local_capacity; DbChunkAssembly assemblies[32]; DbDownloadSlot *downloads; CRITICAL_SECTION lock; CONDITION_VARIABLE changed; } DbStorage;
 typedef struct { char text[DB_TEXT_CAP],sender[9],recipient[9]; uint32_t sequence; int private_message; } DbChatMessage;
 typedef struct { uint32_t sequence; DbChatMessage *message; int used; } DbQueuedMessage;
 typedef struct { char sender[9]; DbQueuedMessage items[256]; uint32_t next_sequence; int used; } DbSenderQueue;
