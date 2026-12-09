@@ -66,7 +66,7 @@ The chunk size is 65,536 bytes. Each fragment carries at most 59,892 data bytes,
 
 ### Join
 
-1. A new peer sends `JOIN` with ID `00` to a bootstrap peer or LAN broadcast ports `9001`–`9010`.
+1. A new peer sends `JOIN` with ID `00` to a bootstrap peer or each active IPv4 subnet broadcast on ports `9001`–`9010`. It also probes hosts on small local subnets twice to handle Wi-Fi networks that drop broadcasts.
 2. The peer with the lowest assigned ID coordinates ID allocation, sends `ID_ASSIGN`, then sends a `PEER_LIST`.
 3. Peers exchange `JOIN` information so each peer learns direct UDP endpoints. The new peer advertises its assigned ID.
 4. Existing peers send `CHAT_SYNC` baselines and file manifests to the new peer. Periodic heartbeats refresh leases; peers expire after six seconds without one.

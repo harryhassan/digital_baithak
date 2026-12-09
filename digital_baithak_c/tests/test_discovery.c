@@ -58,6 +58,14 @@ int main(void) {
         Sleep(50);
     }
     assert(connected);
+    assert(db_transport_send(&second, DB_JOIN, second_join, strlen(second_join), &first_address, 0));
+    assert(db_transport_send(&second, DB_JOIN, second_join, strlen(second_join), &first_address, 0));
+    Sleep(200);
+    {
+        DbPeer peers[DB_PEER_CAP];
+        assert(db_peer_snapshot(&first_peers, peers, DB_PEER_CAP, NULL) == 2);
+        assert(strcmp(first.id, second.id) != 0);
+    }
 
     db_membership_stop(&second_membership);
     db_membership_stop(&first_membership);

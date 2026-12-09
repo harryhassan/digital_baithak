@@ -194,6 +194,17 @@ static int receive_join(DbMembership *m, const DbPacket *p, const struct sockadd
         strncpy(host, inet_ntoa(from->sin_addr), sizeof(host) - 1);
     if (!_stricmp(id, "00")) {
         char assigned[9];
+        DbPeer known[DB_PEER_CAP];
+        size_t i, known_count = db_peer_snapshot(m->peers, known, DB_PEER_CAP, m->self.id);
+        for (i = 0; i < known_count; ++i) {
+            if (known[i].address.sin_addr.s_addr == from->sin_addr.s_addr &&
+                known[i].address.sin_port == from->sin_port) {
+                snprintf(json, sizeof(json), "{\"peer_id\":\"%s\"}", known[i].id);
+                db_transport_send(m->transport, DB_ID_ASSIGN, json, strlen(json), from, 1);
+                peer_list_send(m, from);
+                return 1;
+            }
+        }
         if (!_stricmp(m->self.id, "00")) {
             unsigned long mine = inet_addr(m->self.host), theirs = from->sin_addr.s_addr;
             unsigned short my_port = m->self.port, their_port = (unsigned short)port;
@@ -306,16 +317,69 @@ int db_membership_handle(void *ctx, const DbPacket *p, const struct sockaddr_in 
 }
 
 static void send_broadcast_join(DbMembership *m) {
-    unsigned port;
-    char json[512];
-    size_t size = make_join(m, json, sizeof(json));
-    for (port = 9001; port <= 9010; ++port) {
+    INTERFACE_INFO interfaces[32];
+    DWORD received = 0;
+    int count = 0, i;
+    int scan_unicast = m->discovery_scans < 2;
+    if (scan_unicast) ++m->discovery_scans;
+    if (WSAIoctl(m->transport->socket, SIO_GET_INTERFACE_LIST, NULL, 0,
+        interfaces, sizeof(interfaces), &received, NULL, NULL) != SOCKET_ERROR) {
+        count = (int)(received / sizeof(interfaces[0]));
+        for (i = 0; i < count; ++i) {
+            struct sockaddr_in local = interfaces[i].iiAddress.AddressIn;
+            struct sockaddr_in mask = interfaces[i].iiNetmask.AddressIn;
+            struct sockaddr_in target;
+            DbPeer advertised = m->self;
+            char json[512], *local_ip;
+            size_t size;
+            unsigned port;
+            uint32_t ip = local.sin_addr.s_addr;
+            uint32_t netmask = mask.sin_addr.s_addr;
+            uint32_t ip_host, mask_host, network, broadcast, address;
+            if (local.sin_family != AF_INET || ip == htonl(INADDR_ANY) ||
+                ip == htonl(INADDR_LOOPBACK) || !netmask || netmask == UINT32_MAX)
+                continue;
+            local_ip = inet_ntoa(local.sin_addr);
+            if (!local_ip) continue;
+            strncpy(advertised.host, local_ip, sizeof(advertised.host) - 1);
+            advertised.host[sizeof(advertised.host) - 1] = 0;
+            size = make_peer_join(&advertised, json, sizeof(json));
+            memset(&target, 0, sizeof(target));
+            target.sin_family = AF_INET;
+            target.sin_addr.s_addr = ip | ~netmask;
+            for (port = 9001; port <= 9010; ++port) {
+                target.sin_port = htons((u_short)port);
+                db_transport_send(m->transport, DB_JOIN, json, size, &target, 0);
+            }
+            /* Some Wi-Fi networks drop broadcasts. Probe small local subnets once. */
+            ip_host = ntohl(ip);
+            mask_host = ntohl(netmask);
+            network = ip_host & mask_host;
+            broadcast = network | ~mask_host;
+            if (scan_unicast && broadcast > network && broadcast - network <= 513) {
+                for (address = network + 1; address < broadcast; ++address) {
+                    if (address == ip_host) continue;
+                    target.sin_addr.s_addr = htonl(address);
+                    for (port = 9001; port <= 9010; ++port) {
+                        target.sin_port = htons((u_short)port);
+                        db_transport_send(m->transport, DB_JOIN, json, size, &target, 0);
+                    }
+                }
+            }
+        }
+    }
+    if (!count) {
+        unsigned port;
+        char json[512];
+        size_t size = make_join(m, json, sizeof(json));
         struct sockaddr_in target;
         memset(&target, 0, sizeof(target));
         target.sin_family = AF_INET;
         target.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-        target.sin_port = htons((u_short)port);
-        db_transport_send(m->transport, DB_JOIN, json, size, &target, 0);
+        for (port = 9001; port <= 9010; ++port) {
+            target.sin_port = htons((u_short)port);
+            db_transport_send(m->transport, DB_JOIN, json, size, &target, 0);
+        }
     }
 }
 

@@ -30,7 +30,7 @@ typedef void (*DbChatEvent)(void*,const DbChatMessage*);
 typedef struct { DbTransport*transport; DbPeerTable*peers; DbChatMessage *history; size_t history_count; DbSenderQueue *streams; DbChatEvent on_message; void*event_context; CRITICAL_SECTION lock; uint32_t next_chat_sequence; } DbChat;
 typedef void (*DbPeerLeft)(void*,const char*);
 typedef void (*DbPeerJoined)(void*,const char*);
-typedef struct { DbTransport *transport; DbPeerTable *peers; DbPeer self; HANDLE thread; volatile LONG running; unsigned join_ticks; int needs_announce; DbPeerLeft on_left; DbPeerJoined on_join; void *callback_context; } DbMembership;
+typedef struct { DbTransport *transport; DbPeerTable *peers; DbPeer self; HANDLE thread; volatile LONG running; unsigned join_ticks, discovery_scans; int needs_announce; DbPeerLeft on_left; DbPeerJoined on_join; void *callback_context; } DbMembership;
 int db_transport_open(DbTransport*,const char*,unsigned,const char*);
 void db_transport_close(DbTransport*);
 int db_transport_register(DbTransport*,uint16_t,DbPacketHandler,void*);

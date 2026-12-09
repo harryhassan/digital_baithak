@@ -23,13 +23,7 @@ build\Release\digital_baithak.exe --name Alice --port 9001
 build\Release\digital_baithak.exe --name Bob --port 9002 --bootstrap 192.168.1.20:9001
 ```
 
-Replace the address with Alice’s LAN IP. Both laptops must share a reachable LAN and allow inbound UDP. In Administrator PowerShell on both laptops, run:
-
-```powershell
-New-NetFirewallRule -DisplayName "Digital Baithak UDP" -Direction Inbound -Protocol UDP -LocalPort 9001-9010 -Action Allow -Profile Private
-```
-
-Peers also discover each other by LAN broadcast on ports 9001–9010. If discovery fails, use `--bootstrap <other-laptop-LAN-IP>:9001`. Internet-wide connectivity is not supported.
+On first launch, approve the Windows permission prompt. The app adds an inbound UDP rule for ports 9001–9010, limited to your local subnet. Discovery uses each adapter’s subnet broadcast and briefly probes small subnets when Wi-Fi drops broadcasts. If you declined permission, run `DigitalBaithak.exe --allow-network` as administrator to retry. Both laptops must share a reachable LAN; router client isolation blocks peer traffic. Internet-wide connectivity is not supported.
 
 The peer list supports 255 IDs; `00` means unassigned. People search by display name in the left panel. Click a name for direct chat or **The Fireside** for group chat. No group creation exists. Share files by clicking **Share file** or dragging files into the window. Sharing needs at least three online peers. Use **Files** to browse announced files; download with `/download <file-id> <destination-path>`.
 
