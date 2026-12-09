@@ -335,12 +335,12 @@ static DWORD WINAPI heartbeat_loop(void *ctx) {
                 if (m->on_left) m->on_left(m->callback_context, gone[i]);
             tick = 0;
         }
-        if (!_stricmp(m->self.id, "00") && ++m->join_ticks >= 10) {
+        if (!_stricmp(m->self.id, "00") && ++m->join_ticks % 10 == 0) {
             DbPeer known[DB_PEER_CAP];
-            if (db_peer_snapshot(m->peers, known, DB_PEER_CAP, "00") == 0)
-                assign_self(m, "01");
             send_broadcast_join(m);
-            m->join_ticks = 0;
+            /* Give simultaneous starters time to see each other's unassigned JOIN. */
+            if (m->join_ticks >= 50 && db_peer_snapshot(m->peers, known, DB_PEER_CAP, "00") == 0)
+                assign_self(m, "01");
         }
         Sleep(200);
     }

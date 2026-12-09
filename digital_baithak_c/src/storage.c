@@ -57,7 +57,7 @@ size_t db_storage_files(DbStorage*s,DbManifest*out,size_t cap){size_t i,n=0;Ente
 int db_storage_share(DbStorage*s,const char*path){
     DbManifest m;DbChunk*chunks=NULL;DbPeer peers[DB_PEER_CAP];size_t*holders=NULL;size_t count=0,i,j,n,self=DB_PEER_CAP;uint8_t transfer[16];DbStoredFile*f;
     n=db_peer_snapshot(s->peers,peers,DB_PEER_CAP,NULL);
-    if(n<4){fprintf(stderr,"Share needs four online peers for two remote replicas.\n");return 0;}
+    if(n<3){fprintf(stderr,"Share needs three online peers for two replicas without a full-file holder.\n");return 0;}
     for(i=0;i<n;i++)if(!_stricmp(peers[i].id,s->transport->id)){self=i;break;}
     if(self==DB_PEER_CAP||!db_file_split(path,&m,&chunks,&count)||!build_placements(m.id,count,peers,n,&holders)){db_file_free(&m,chunks,count);free(holders);return 0;}
     EnterCriticalSection(&s->lock);

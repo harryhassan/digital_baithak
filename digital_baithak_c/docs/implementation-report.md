@@ -8,7 +8,7 @@ Each Windows app is a UDP peer. No permanent server stores messages or files. A 
 
 Group chat sends each message to all known peers. Reliable UDP ACKs and retries handle packet loss. A separate per-sender sequence lets receivers buffer reordered messages. Direct messages target one peer ID.
 
-Files use 64 KiB chunks. Each manifest contains the file SHA-256 ID and each chunk hash. Rendezvous SHA-256 scores rank peers per chunk; a least-loaded pass assigns two distinct replicas. Four online peers are required for sharing. A downloader requests eight chunks at a time from both planned holders. If a holder fails, it searches current peers. Verified chunks are stored under `chunks`; after clean exit the peer removes its own chunk directory.
+Files use 64 KiB chunks. Each manifest contains the file SHA-256 ID and each chunk hash. Rendezvous SHA-256 scores rank peers per chunk; a least-loaded pass assigns two distinct replicas. Three online peers are the minimum for sharing: two replicas can live on distinct peers while every peer stores less than the full file. A downloader requests eight chunks at a time from both planned holders. If a holder fails, it searches current peers. Verified chunks are stored under `chunks`; after clean exit the peer removes its own chunk directory.
 
 ```mermaid
 flowchart LR
@@ -22,7 +22,7 @@ flowchart LR
 
 The automated Windows test suite uses local Winsock UDP sockets. It runs four peers in one process, each sharing two generated 2 MiB files. It checks 256 unique chunks, exactly two replicas per chunk, balanced storage, chunk files on disk, and no peer holding a whole file. During a separate 2 MiB download it silently stops peer 2 without sending `LEAVE`. The other peers detect the missing heartbeats, the download completes from multiple providers, the output bytes and hash match, and the three remaining peers restore two replicas per chunk.
 
-Chat tests cover automatic ID assignment, group and direct messages, join and leave notifications, late-join baselines, reordered sequence delivery, and duplicate suppression. Protocol and storage unit tests cover packet encoding, malformed input, SHA-256, chunk splitting, and file assembly.
+The discovery test starts two unassigned peers together, then checks that both receive different IDs and see each other. Chat tests cover automatic ID assignment, group and direct messages, join and leave notifications, late-join baselines, reordered sequence delivery, and duplicate suppression. Protocol and storage unit tests cover packet encoding, malformed input, SHA-256, chunk splitting, and file assembly.
 
 Commands used with CMake 4.4.4 and Zig C compiler 0.17.1 on Windows:
 
@@ -31,14 +31,15 @@ cmake --build build-zig --clean-first
 ctest --test-dir build-zig --output-on-failure --timeout 180 --repeat until-fail:2
 ```
 
-Both repetitions passed all four test groups. Test runtimes varied with UDP scheduling; chart shows the latest repeat’s per-test durations.
+Latest run passed all five tests. Test runtimes vary with UDP scheduling; chart shows that run’s per-test durations.
 
 | Test | What it covers | Latest observed run |
 | --- | --- | ---: |
-| `protocol` | Header encode/decode and validation | 0.01 s |
+| `protocol` | Header encode/decode and validation | 0.04 s |
 | `storage` | Hashing, splitting, assembly | 0.03 s |
-| `network` | Membership, group/DM, late join and ordering | 0.83 s |
-| `transfer` | Four peers, eight 2 MiB files, crash recovery and redistribution | 12.23 s |
+| `network` | Membership, group/DM, late join and ordering | 1.07 s |
+| `discovery` | Two simultaneous unassigned peers, unique IDs and mutual visibility | 0.46 s |
+| `transfer` | Four peers, eight 2 MiB files, crash recovery and redistribution | 12.99 s |
 
 One direct crash-recovery run completed a 2 MiB output in 3.80 s using two providers. This includes local chunks and network retrieval; it is end-to-end completion time, not raw network throughput. The full transfer test also includes heartbeat expiry and replica redistribution.
 

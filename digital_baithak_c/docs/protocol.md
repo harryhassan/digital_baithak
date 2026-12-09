@@ -84,7 +84,7 @@ The chunk size is 65,536 bytes. Each fragment carries at most 59,892 data bytes,
 3. Rank peers for every chunk by `SHA256(file ID : chunk index : peer ID)`. A load-balancing pass assigns each chunk to two distinct peers, using that ranking to break ties.
 4. Send each assigned replica with reliable `CHUNK_STORE` fragments. Keep only chunks assigned to this peer in its local chunk directory.
 
-Sharing requires at least four online peers. This lets two replicas live on distinct peers while the balanced layout keeps every peer below the full file size.
+Sharing requires at least three online peers. This lets two replicas live on distinct peers while the balanced layout keeps every peer below the full file size.
 
 ### Download and recovery
 
