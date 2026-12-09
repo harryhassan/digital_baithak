@@ -14,7 +14,7 @@ static LRESULT CALLBACK gui_window_proc(HWND hwnd,UINT msg,WPARAM wp,LPARAM lp){
     case WM_DB_CHAT:if(g){GuiLine*l=(GuiLine*)lp;if(g->line_count==256){memmove(g->lines,g->lines+1,255*sizeof(*g->lines));g->line_count=255;}g->lines[g->line_count++]=*l;HeapFree(GetProcessHeap(),0,l);InvalidateRect(hwnd,NULL,FALSE);}return 0;
     case WM_DB_JOB:if(g){char*m=(char*)lp;feed_add(g,NULL,m,1,0);HeapFree(GetProcessHeap(),0,m);}return 0;
     case WM_CLOSE:if(g&&InterlockedCompareExchange(&g->workers,0,0)>0){g->closing=1;feed_add(g,NULL,"Finishing file operation before closing…",1,0);return 0;}DestroyWindow(hwnd);return 0;
-    case WM_DESTROY:if(g){KillTimer(hwnd,1);KillTimer(hwnd,2);db_membership_stop(&g->backend.membership);db_transport_close(&g->backend.transport);db_storage_free(&g->backend.storage);db_chat_free(&g->backend.chat);db_peers_free(&g->backend.peers);DeleteObject(g->regular);DeleteObject(g->bold);DeleteObject(g->small);DeleteObject(edit_brush);if(g->icon)DestroyIcon(g->icon);}PostQuitMessage(0);return 0;
+    case WM_DESTROY:if(g){KillTimer(hwnd,1);KillTimer(hwnd,2);db_membership_stop(&g->backend.membership);db_storage_wait(&g->backend.storage);db_transport_close(&g->backend.transport);db_storage_free(&g->backend.storage);db_chat_free(&g->backend.chat);db_peers_free(&g->backend.peers);DeleteObject(g->regular);DeleteObject(g->bold);DeleteObject(g->small);DeleteObject(edit_brush);if(g->icon)DestroyIcon(g->icon);}PostQuitMessage(0);return 0;
     }
     return DefWindowProcA(hwnd,msg,wp,lp);
 }

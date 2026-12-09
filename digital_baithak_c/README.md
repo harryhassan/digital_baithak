@@ -1,32 +1,38 @@
 # Digital Baithak C
 
-One Windows C11 executable: LAN peer chat, direct messages, replicated file sharing, and an animated fireside interface. Uses built-in Win32, Winsock, and BCrypt APIs.
+Windows C11 peer chat and LAN file sharing. One executable includes the animated fireside interface, group chat, direct messages, peer list, file sharing, chunk storage, and downloads.
 
 ## Build
 
-Use Visual Studio Developer PowerShell with the C workload and CMake:
+Install Visual Studio 2022 Build Tools with **Desktop development with C++**, CMake, and Windows SDK. In Developer PowerShell:
 
 ```powershell
-cmake -S . -B build
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-Executable: `build\Release\digital_baithak.exe`.
+Prebuilt Windows x64 app: [release/DigitalBaithak.exe](release/DigitalBaithak.exe). It has no external assets or DLLs; peers can run that executable directly. CMake also creates four test executables.
 
-## Join the same LAN
+## Join peers on one LAN
 
-Run the executable on each Windows computer. It prompts each user for a display name. Pass `--name Alice` to skip the prompt. Give each peer a unique name. Peers on separate computers may use the same port; use different ports for multiple peers on one computer:
+Start one executable per person. Name prompt opens at startup. Set a known peer as bootstrap for easier discovery:
 
 ```powershell
-.\build\Release\digital_baithak.exe --name Alice --port 9001
-.\build\Release\digital_baithak.exe --name Bob --port 9002 --bootstrap 192.168.1.20:9001
+build\Release\digital_baithak.exe --name Alice --port 9001
+build\Release\digital_baithak.exe --name Bob --port 9002 --bootstrap 192.168.1.20:9001
 ```
 
-Replace `192.168.1.20` with the first computer's LAN address. Allow the app through Windows Firewall. Without `--bootstrap`, peers discover each other by LAN broadcast on ports 9001–9010. Internet-wide connections are not supported; peers must share a LAN or reachable local subnet.
+Replace the address with Alice’s LAN IP. Allow UDP through Windows Firewall. Peers can also discover each other by broadcast on ports 9001–9010. Internet-wide connectivity is not supported; peers must share a reachable LAN.
 
-The app creates a random peer ID each run and shows each peer's chosen display name. Click **The Fireside** for the single group chat. Search by name and click a person for a one-to-one chat. Group mode draws one character per online peer, including you; direct mode draws two. Join and leave notices update for everyone as peers appear or time out.
+The peer list supports 255 IDs; `00` means unassigned. People search by display name in the left panel. Click a name for direct chat or **The Fireside** for group chat. No group creation exists. Share files by clicking **Share file** or dragging files into the window. Sharing needs at least four online peers. Use **Files** to browse announced files; download with `/download <file-id> <destination-path>`.
 
-Click **Share file** or drop files onto the chat window to share them. Click **Files** to see announced file IDs. In the message box, `/download <file-id> <destination-path>` downloads a file. Group and direct chats have no group-creation feature.
+## Storage and protocol
 
-The wire header is 8 bytes: magic, version, message type, 1-byte peer ID, 2-byte sequence, and 2-byte payload size. Peer table supports 255 peers. Files split into 64 KiB chunks, then UDP-sized fragments; receiver reassembles by byte offset and verifies each chunk and complete file with SHA-256. Rendezvous hashing chooses up to two chunk replicas across online peers. Sender keeps a full local copy. Shared and received chunks are written under `chunks` in a per-client folder. The app deletes that folder when the client exits. Transfer retries use ACKs. This is LAN-only and not encrypted.
+Files split into 64 KiB chunks, then into UDP-sized fragments. SHA-256 verifies each chunk and the completed file. Rendezvous scores rank candidate peers; a load-balancing pass assigns two distinct replicas per chunk. Download requests go to both planned holders and search current peers if a replica disappears. Per-client chunk files live in `chunks\peer_<id>_<process>` and are deleted on clean exit.
+
+Packet format, message types, and operation flows: [docs/protocol.md](docs/protocol.md). Design, tests, measured timings, and limits: [docs/implementation-report.md](docs/implementation-report.md).
+
+## Test
+
+`test_network` covers ID assignment, group and direct messages, late-join ordering, and leave notification. `test_transfer` starts four local UDP peers, shares eight 2 MiB files, checks two replicas and chunk cleanup, then removes one peer during a multi-source download and verifies the output hash and bytes.
