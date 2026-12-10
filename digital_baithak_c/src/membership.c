@@ -77,7 +77,8 @@ size_t db_peer_snapshot(DbPeerTable *table, DbPeer *out, size_t cap, const char 
 
 int db_peer_touch(DbPeerTable *table, const char *id) {
     DbPeer peer;
-    if (!db_peer_find(table, id, &peer)) return 0;
+    if (!db_peer_find(table, id, &peer))
+        return 0;
     peer.last_seen = seconds_now();
     peer.active = 1;
     return db_peer_upsert(table, &peer);
@@ -89,9 +90,11 @@ size_t db_peer_expire(DbPeerTable *table, double age, char (*ids)[9], size_t cap
     EnterCriticalSection(&table->lock);
     while (i < table->count) {
         if (now - table->peers[i].last_seen > age) {
-            if (count < cap) strcpy(ids[count++], table->peers[i].id);
+            if (count < cap)
+                strcpy(ids[count++], table->peers[i].id);
             table->peers[i] = table->peers[--table->count];
-        } else ++i;
+        } else
+            ++i;
     }
     LeaveCriticalSection(&table->lock);
     return count;
@@ -103,7 +106,8 @@ static int is_coordinator(DbMembership *m) {
     unsigned long lowest = strtoul(m->self.id, NULL, 16);
     for (i = 0; i < count; ++i) {
         unsigned long candidate = strtoul(peers[i].id, NULL, 16);
-        if (candidate && candidate < lowest) lowest = candidate;
+        if (candidate && candidate < lowest)
+            lowest = candidate;
     }
     return lowest == strtoul(m->self.id, NULL, 16);
 }
@@ -112,7 +116,8 @@ static int allocate_peer_id(DbMembership *m, char id[9]) {
     DbPeer peers[DB_PEER_CAP];
     unsigned char used[256] = {0};
     size_t i, count = db_peer_snapshot(m->peers, peers, DB_PEER_CAP, NULL);
-    for (i = 0; i < count; ++i) used[(unsigned char)strtoul(peers[i].id, NULL, 16)] = 1;
+    for (i = 0; i < count; ++i)
+        used[(unsigned char)strtoul(peers[i].id, NULL, 16)] = 1;
     for (i = 1; i <= 255; ++i) {
         if (!used[i]) {
             snprintf(id, 9, "%02X", (unsigned)i);
@@ -125,7 +130,8 @@ static int allocate_peer_id(DbMembership *m, char id[9]) {
 static void assign_self(DbMembership *m, const char *id) {
     char old_id[9];
     strcpy(old_id, m->self.id);
-    if (!_stricmp(old_id, "00")) m->needs_announce = 1;
+    if (!_stricmp(old_id, "00"))
+        m->needs_announce = 1;
     strcpy(m->self.id, id);
     EnterCriticalSection(&m->transport->lock);
     strcpy(m->transport->id, id);
@@ -140,8 +146,8 @@ static size_t make_peer_join(const DbPeer *peer, char *json, size_t capacity) {
     db_json_quote(peer->name, name, sizeof(name));
     db_json_quote(peer->host, host, sizeof(host));
     return (size_t)snprintf(json, capacity,
-        "{\"peer_id\":%s,\"display_name\":%s,\"host\":%s,\"port\":%u}",
-        id, name, host, peer->port);
+                            "{\"peer_id\":%s,\"display_name\":%s,\"host\":%s,\"port\":%u}", id,
+                            name, host, peer->port);
 }
 
 static size_t make_join(DbMembership *m, char *json, size_t capacity) {
@@ -164,21 +170,23 @@ static void peer_list_send(DbMembership *m, const struct sockaddr_in *to) {
     char json[DB_MAX_DATAGRAM - DB_HEADER_SIZE], id[32], name[160], host[128];
     strcpy(json, "{\"peers\":[");
     for (i = 0; i < count; ++i) {
-        if (!_stricmp(peers[i].id, m->self.id)) continue;
+        if (!_stricmp(peers[i].id, m->self.id))
+            continue;
         db_json_quote(peers[i].id, id, sizeof(id));
         db_json_quote(peers[i].name, name, sizeof(name));
         db_json_quote(peers[i].host, host, sizeof(host));
         used += (size_t)snprintf(json + used, sizeof(json) - used,
-            "%s{\"peer_id\":%s,\"display_name\":%s,\"host\":%s,\"port\":%u}",
-            used > 10 ? "," : "", id, name, host, peers[i].port);
-        if (used > sizeof(json) - 256) return;
+                                 "%s{\"peer_id\":%s,\"display_name\":%s,\"host\":%s,\"port\":%u}",
+                                 used > 10 ? "," : "", id, name, host, peers[i].port);
+        if (used > sizeof(json) - 256)
+            return;
     }
     db_json_quote(m->self.id, id, sizeof(id));
     db_json_quote(m->self.name, name, sizeof(name));
     db_json_quote(m->self.host, host, sizeof(host));
     used += (size_t)snprintf(json + used, sizeof(json) - used,
-        "%s{\"peer_id\":%s,\"display_name\":%s,\"host\":%s,\"port\":%u}]}",
-        used > 10 ? "," : "", id, name, host, m->self.port);
+                             "%s{\"peer_id\":%s,\"display_name\":%s,\"host\":%s,\"port\":%u}]}",
+                             used > 10 ? "," : "", id, name, host, m->self.port);
     db_transport_send(m->transport, DB_PEER_LIST, json, used, to, 1);
 }
 
@@ -187,8 +195,10 @@ static int receive_join(DbMembership *m, const DbPacket *p, const struct sockadd
     uint64_t port;
     DbPeer peer;
     if (!db_json_string((const char *)p->payload, p->payload_size, "peer_id", id, sizeof(id)) ||
-        !db_json_string((const char *)p->payload, p->payload_size, "display_name", name, sizeof(name)) ||
-        !db_json_uint((const char *)p->payload, p->payload_size, "port", &port) || !port || port > 65535)
+        !db_json_string((const char *)p->payload, p->payload_size, "display_name", name,
+                        sizeof(name)) ||
+        !db_json_uint((const char *)p->payload, p->payload_size, "port", &port) || !port ||
+        port > 65535)
         return 0;
     if (!db_json_string((const char *)p->payload, p->payload_size, "host", host, sizeof(host)))
         strncpy(host, inet_ntoa(from->sin_addr), sizeof(host) - 1);
@@ -208,10 +218,12 @@ static int receive_join(DbMembership *m, const DbPacket *p, const struct sockadd
         if (!_stricmp(m->self.id, "00")) {
             unsigned long mine = inet_addr(m->self.host), theirs = from->sin_addr.s_addr;
             unsigned short my_port = m->self.port, their_port = (unsigned short)port;
-            if (mine > theirs || (mine == theirs && my_port >= their_port)) return 1;
+            if (mine > theirs || (mine == theirs && my_port >= their_port))
+                return 1;
             assign_self(m, "01");
         }
-        if (!is_coordinator(m) || !allocate_peer_id(m, assigned)) return 1;
+        if (!is_coordinator(m) || !allocate_peer_id(m, assigned))
+            return 1;
         memset(&peer, 0, sizeof(peer));
         strcpy(peer.id, assigned);
         strncpy(peer.name, name, sizeof(peer.name) - 1);
@@ -220,15 +232,18 @@ static int receive_join(DbMembership *m, const DbPacket *p, const struct sockadd
         peer.address.sin_addr.s_addr = inet_addr(host);
         peer.port = (unsigned short)port;
         strncpy(peer.host, host, sizeof(peer.host) - 1);
-        if (!db_peer_upsert(m->peers, &peer)) return 0;
-        if (m->on_join) m->on_join(m->callback_context, peer.id);
+        if (!db_peer_upsert(m->peers, &peer))
+            return 0;
+        if (m->on_join)
+            m->on_join(m->callback_context, peer.id);
         snprintf(json, sizeof(json), "{\"peer_id\":\"%s\"}", assigned);
         db_transport_send(m->transport, DB_ID_ASSIGN, json, strlen(json), from, 1);
         peer_list_send(m, from);
         send_join_to_known(m, &peer);
         return 1;
     }
-    if (!_stricmp(id, m->self.id)) return 1;
+    if (!_stricmp(id, m->self.id))
+        return 1;
     if (db_peer_find(m->peers, id, &peer)) {
         peer.address.sin_family = AF_INET;
         peer.address.sin_port = htons((u_short)port);
@@ -248,8 +263,10 @@ static int receive_join(DbMembership *m, const DbPacket *p, const struct sockadd
     peer.address.sin_addr.s_addr = inet_addr(host);
     peer.port = (unsigned short)port;
     strncpy(peer.host, host, sizeof(peer.host) - 1);
-    if (!db_peer_upsert(m->peers, &peer)) return 0;
-    if (m->on_join) m->on_join(m->callback_context, peer.id);
+    if (!db_peer_upsert(m->peers, &peer))
+        return 0;
+    if (m->on_join)
+        m->on_join(m->callback_context, peer.id);
     peer_list_send(m, from);
     send_join_to_known(m, &peer);
     return 1;
@@ -258,13 +275,16 @@ static int receive_join(DbMembership *m, const DbPacket *p, const struct sockadd
 int db_membership_handle(void *ctx, const DbPacket *p, const struct sockaddr_in *from) {
     DbMembership *m = (DbMembership *)ctx;
     char json[DB_MAX_DATAGRAM - DB_HEADER_SIZE + 1];
-    if (p->payload_size >= sizeof(json)) return 0;
+    if (p->payload_size >= sizeof(json))
+        return 0;
     memcpy(json, p->payload, p->payload_size);
     json[p->payload_size] = 0;
-    if (p->type == DB_JOIN) return receive_join(m, p, from);
+    if (p->type == DB_JOIN)
+        return receive_join(m, p, from);
     if (p->type == DB_ID_ASSIGN) {
         char id[9];
-        if (!db_json_string(json, p->payload_size, "peer_id", id, sizeof(id))) return 0;
+        if (!db_json_string(json, p->payload_size, "peer_id", id, sizeof(id)))
+            return 0;
         assign_self(m, id);
         return 1;
     }
@@ -277,18 +297,23 @@ int db_membership_handle(void *ctx, const DbPacket *p, const struct sockaddr_in 
             uint64_t port;
             DbPeer peer;
             int is_new;
-            if (len >= sizeof(object)) return 0;
-            memcpy(object, item, len); object[len] = 0;
+            if (len >= sizeof(object))
+                return 0;
+            memcpy(object, item, len);
+            object[len] = 0;
             if (!db_json_string(object, len, "peer_id", id, sizeof(id)) ||
                 !db_json_string(object, len, "display_name", name, sizeof(name)) ||
                 !db_json_uint(object, len, "port", &port) || !port || port > 65535 ||
-                !db_json_string(object, len, "host", host, sizeof(host))) return 0;
-            if (!_stricmp(m->self.id, "00") && port == m->self.port && !_stricmp(host, m->self.host)) {
+                !db_json_string(object, len, "host", host, sizeof(host)))
+                return 0;
+            if (!_stricmp(m->self.id, "00") && port == m->self.port &&
+                !_stricmp(host, m->self.host)) {
                 assign_self(m, id);
                 changed_id = 1;
                 continue;
             }
-            if (!_stricmp(id, m->self.id)) continue;
+            if (!_stricmp(id, m->self.id))
+                continue;
             is_new = !db_peer_find(m->peers, id, &peer);
             memset(&peer, 0, sizeof(peer));
             strncpy(peer.id, id, sizeof(peer.id) - 1);
@@ -298,8 +323,10 @@ int db_membership_handle(void *ctx, const DbPacket *p, const struct sockaddr_in 
             peer.address.sin_family = AF_INET;
             peer.address.sin_port = htons((u_short)port);
             peer.address.sin_addr.s_addr = inet_addr(host);
-            if (!db_peer_upsert(m->peers, &peer)) return 0;
-            if (is_new && m->on_join) m->on_join(m->callback_context, id);
+            if (!db_peer_upsert(m->peers, &peer))
+                return 0;
+            if (is_new && m->on_join)
+                m->on_join(m->callback_context, id);
         }
         if (m->needs_announce) {
             send_join_to_known(m, &m->self);
@@ -307,7 +334,8 @@ int db_membership_handle(void *ctx, const DbPacket *p, const struct sockaddr_in 
         }
         return 1;
     }
-    if (p->type == DB_HEARTBEAT) return db_peer_touch(m->peers, p->sender);
+    if (p->type == DB_HEARTBEAT)
+        return db_peer_touch(m->peers, p->sender);
     if (p->type == DB_LEAVE) {
         if (db_peer_remove(m->peers, p->sender) && m->on_left)
             m->on_left(m->callback_context, p->sender);
@@ -321,9 +349,10 @@ static void send_broadcast_join(DbMembership *m) {
     DWORD received = 0;
     int count = 0, i;
     int scan_unicast = m->discovery_scans < 2;
-    if (scan_unicast) ++m->discovery_scans;
-    if (WSAIoctl(m->transport->socket, SIO_GET_INTERFACE_LIST, NULL, 0,
-        interfaces, sizeof(interfaces), &received, NULL, NULL) != SOCKET_ERROR) {
+    if (scan_unicast)
+        ++m->discovery_scans;
+    if (WSAIoctl(m->transport->socket, SIO_GET_INTERFACE_LIST, NULL, 0, interfaces,
+                 sizeof(interfaces), &received, NULL, NULL) != SOCKET_ERROR) {
         count = (int)(received / sizeof(interfaces[0]));
         for (i = 0; i < count; ++i) {
             struct sockaddr_in local = interfaces[i].iiAddress.AddressIn;
@@ -340,7 +369,8 @@ static void send_broadcast_join(DbMembership *m) {
                 ip == htonl(INADDR_LOOPBACK) || !netmask || netmask == UINT32_MAX)
                 continue;
             local_ip = inet_ntoa(local.sin_addr);
-            if (!local_ip) continue;
+            if (!local_ip)
+                continue;
             strncpy(advertised.host, local_ip, sizeof(advertised.host) - 1);
             advertised.host[sizeof(advertised.host) - 1] = 0;
             size = make_peer_join(&advertised, json, sizeof(json));
@@ -358,7 +388,8 @@ static void send_broadcast_join(DbMembership *m) {
             broadcast = network | ~mask_host;
             if (scan_unicast && broadcast > network && broadcast - network <= 513) {
                 for (address = network + 1; address < broadcast; ++address) {
-                    if (address == ip_host) continue;
+                    if (address == ip_host)
+                        continue;
                     target.sin_addr.s_addr = htonl(address);
                     for (port = 9001; port <= 9010; ++port) {
                         target.sin_port = htons((u_short)port);
@@ -396,7 +427,8 @@ static DWORD WINAPI heartbeat_loop(void *ctx) {
             db_peer_touch(m->peers, m->self.id);
             count = db_peer_expire(m->peers, 6.0, gone, DB_PEER_CAP);
             for (i = 0; i < count; ++i)
-                if (m->on_left) m->on_left(m->callback_context, gone[i]);
+                if (m->on_left)
+                    m->on_left(m->callback_context, gone[i]);
             tick = 0;
         }
         if (!_stricmp(m->self.id, "00") && ++m->join_ticks % 10 == 0) {
@@ -411,15 +443,19 @@ static DWORD WINAPI heartbeat_loop(void *ctx) {
     return 0;
 }
 
-int db_membership_start(DbMembership *m, DbTransport *t, DbPeerTable *peers,
-    const char *name, const char *host, unsigned port, const struct sockaddr_in *bootstrap,
-    DbPeerLeft callback, DbPeerJoined joined, void *ctx) {
+int db_membership_start(DbMembership *m, DbTransport *t, DbPeerTable *peers, const char *name,
+                        const char *host, unsigned port, const struct sockaddr_in *bootstrap,
+                        DbPeerLeft callback, DbPeerJoined joined, void *ctx) {
     struct sockaddr_in bound;
     int len = sizeof(bound);
     char json[512];
     size_t size;
     memset(m, 0, sizeof(*m));
-    m->transport = t; m->peers = peers; m->on_left = callback; m->on_join = joined; m->callback_context = ctx;
+    m->transport = t;
+    m->peers = peers;
+    m->on_left = callback;
+    m->on_join = joined;
+    m->callback_context = ctx;
     strncpy(m->self.id, t->id, sizeof(m->self.id) - 1);
     strncpy(m->self.name, name, sizeof(m->self.name) - 1);
     strncpy(m->self.host, host, sizeof(m->self.host) - 1);
@@ -431,10 +467,13 @@ int db_membership_start(DbMembership *m, DbTransport *t, DbPeerTable *peers,
         !db_transport_register(t, DB_PEER_LIST, db_membership_handle, m) ||
         !db_transport_register(t, DB_HEARTBEAT, db_membership_handle, m) ||
         !db_transport_register(t, DB_LEAVE, db_membership_handle, m) ||
-        !db_transport_register(t, DB_ID_ASSIGN, db_membership_handle, m)) return 0;
+        !db_transport_register(t, DB_ID_ASSIGN, db_membership_handle, m))
+        return 0;
     size = make_join(m, json, sizeof(json));
-    if (bootstrap) db_transport_send(t, DB_JOIN, json, size, bootstrap, 1);
-    else if (strcmp(m->self.id, "00")) send_broadcast_join(m);
+    if (bootstrap)
+        db_transport_send(t, DB_JOIN, json, size, bootstrap, 1);
+    else if (strcmp(m->self.id, "00"))
+        send_broadcast_join(m);
     InterlockedExchange(&m->running, 1);
     m->thread = CreateThread(NULL, 0, heartbeat_loop, m, 0, NULL);
     return m->thread != NULL;
@@ -455,5 +494,6 @@ void db_membership_stop(DbMembership *m) {
     db_membership_halt(m);
     count = db_peer_snapshot(m->peers, peers, DB_PEER_CAP, m->self.id);
     for (i = 0; i < count; ++i)
-        db_transport_send(m->transport, DB_LEAVE, "{\"reason\":\"shutdown\"}", 21, &peers[i].address, 1);
+        db_transport_send(m->transport, DB_LEAVE, "{\"reason\":\"shutdown\"}", 21,
+                          &peers[i].address, 1);
 }

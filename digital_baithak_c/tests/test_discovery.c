@@ -26,10 +26,10 @@ int main(void) {
     assert(first_port != second_port);
     db_peers_init(&first_peers);
     db_peers_init(&second_peers);
-    assert(db_membership_start(&first_membership, &first, &first_peers,
-        "First", "127.0.0.1", first_port, NULL, NULL, NULL, NULL));
-    assert(db_membership_start(&second_membership, &second, &second_peers,
-        "Second", "127.0.0.1", second_port, NULL, NULL, NULL, NULL));
+    assert(db_membership_start(&first_membership, &first, &first_peers, "First", "127.0.0.1",
+                               first_port, NULL, NULL, NULL, NULL));
+    assert(db_membership_start(&second_membership, &second, &second_peers, "Second", "127.0.0.1",
+                               second_port, NULL, NULL, NULL, NULL));
 
     memset(&first_address, 0, sizeof(first_address));
     first_address.sin_family = AF_INET;
@@ -40,26 +40,31 @@ int main(void) {
     second_address.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
     second_address.sin_port = htons((u_short)second_port);
     snprintf(first_join, sizeof(first_join),
-        "{\"peer_id\":\"00\",\"display_name\":\"First\",\"host\":\"127.0.0.1\",\"port\":%u}", first_port);
+             "{\"peer_id\":\"00\",\"display_name\":\"First\",\"host\":\"127.0.0.1\",\"port\":%u}",
+             first_port);
     snprintf(second_join, sizeof(second_join),
-        "{\"peer_id\":\"00\",\"display_name\":\"Second\",\"host\":\"127.0.0.1\",\"port\":%u}", second_port);
+             "{\"peer_id\":\"00\",\"display_name\":\"Second\",\"host\":\"127.0.0.1\",\"port\":%u}",
+             second_port);
     assert(db_transport_send(&first, DB_JOIN, first_join, strlen(first_join), &second_address, 1));
-    assert(db_transport_send(&second, DB_JOIN, second_join, strlen(second_join), &first_address, 1));
+    assert(
+        db_transport_send(&second, DB_JOIN, second_join, strlen(second_join), &first_address, 1));
 
     for (i = 0; i < 100; ++i) {
         DbPeer first_view[DB_PEER_CAP], second_view[DB_PEER_CAP];
         size_t first_count = db_peer_snapshot(&first_peers, first_view, DB_PEER_CAP, NULL);
         size_t second_count = db_peer_snapshot(&second_peers, second_view, DB_PEER_CAP, NULL);
-        if (strcmp(first.id, "00") && strcmp(second.id, "00") &&
-            strcmp(first.id, second.id) && first_count == 2 && second_count == 2) {
+        if (strcmp(first.id, "00") && strcmp(second.id, "00") && strcmp(first.id, second.id) &&
+            first_count == 2 && second_count == 2) {
             connected = 1;
             break;
         }
         Sleep(50);
     }
     assert(connected);
-    assert(db_transport_send(&second, DB_JOIN, second_join, strlen(second_join), &first_address, 0));
-    assert(db_transport_send(&second, DB_JOIN, second_join, strlen(second_join), &first_address, 0));
+    assert(
+        db_transport_send(&second, DB_JOIN, second_join, strlen(second_join), &first_address, 0));
+    assert(
+        db_transport_send(&second, DB_JOIN, second_join, strlen(second_join), &first_address, 0));
     Sleep(200);
     {
         DbPeer peers[DB_PEER_CAP];
