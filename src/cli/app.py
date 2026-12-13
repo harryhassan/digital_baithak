@@ -50,13 +50,22 @@ class _PeerAwareManifestRegistry:
         return self._registry.get_manifest(file_id)
 
     def get_chunk_holders(self, file_id: str, chunk_index: int):
+        active_peers = {
+            peer.peer_id.rstrip("\x00").upper(): peer
+            for peer in self._peer_table.get_active_peers()
+        }
+        local_id = self._local_peer_id.rstrip("\x00").upper()
+
         holders = []
         for peer_id in self._registry.get_chunk_holders(file_id, chunk_index):
-            if peer_id == self._local_peer_id:
+            normalized_id = peer_id.rstrip("\x00").upper()
+            if normalized_id == local_id:
                 continue
-            peer = self._peer_table.get_peer(peer_id)
-            if peer is not None and peer.status == "ACTIVE":
+
+            peer = active_peers.get(normalized_id)
+            if peer is not None:
                 holders.append(peer)
+
         return tuple(holders)
 
     def remove_peer_from_all(self, peer_id: str) -> None:
