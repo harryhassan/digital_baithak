@@ -1,48 +1,142 @@
-# Digital Baithak
+# 🔥 Digital Baithak
 
-Digital Baithak is a peer-to-peer group chat and distributed file-sharing project with two independent implementations. The **C11 Windows application** provides a native graphical interface; the **Python implementation** provides a command-line interface and the original reference implementation. Each version runs as its own network and uses its own wire protocol, so Python and C peers cannot communicate with one another.
+<p align="center">
+  <strong>A fireside LAN chat and peer-to-peer file sharing app</strong><br>
+  <sub>One community • private conversations • distributed files • Windows desktop</sub>
+</p>
 
-## C11 Windows application (featured version)
+<p align="center">
+  <a href="digital_baithak_c/README.md">Windows C app</a> &nbsp; ◆ &nbsp;
+  <a href="#python-reference-version">Earlier Python version</a> &nbsp; ◆ &nbsp;
+  <a href="digital_baithak_c/docs/protocol.md">C protocol</a> &nbsp; ◆ &nbsp;
+  <a href="docs/se/SRS.md">Project requirements</a>
+</p>
 
-The C version is a standalone native Windows GUI built with C11, Win32, and Winsock. It includes LAN peer discovery, group chat and direct messages, file sharing, chunked replicated storage, and SHA-256 verification. It uses a compact 8-byte protocol header that is separate from the Python version's protocol.
+<p align="center">
+  <img alt="C11" src="https://img.shields.io/badge/C11-native-blue?style=for-the-badge">
+  <img alt="Windows" src="https://img.shields.io/badge/Windows-desktop-1687d9?style=for-the-badge&logo=windows">
+  <img alt="LAN peer to peer" src="https://img.shields.io/badge/network-LAN%20P2P-31a86b?style=for-the-badge">
+  <img alt="UDP" src="https://img.shields.io/badge/transport-UDP-34495e?style=for-the-badge">
+</p>
 
-- [Download the Windows executable](https://github.com/harryhassan/digital_baithak/raw/refs/heads/main/digital_baithak_c/release/DigitalBaithak.exe)
-- [Browse the C source code](https://github.com/harryhassan/digital_baithak/tree/main/digital_baithak_c/src)
-- [C version build and usage guide](digital_baithak_c/README.md)
-- [C protocol notes](digital_baithak_c/docs/protocol.md)
+---
 
-The executable is a prebuilt Windows release. To build from source, use CMake with Visual Studio 2022 and the Windows SDK; see the C version guide for details.
+## ✨ The project in a glance
 
-## Python implementation
+Digital Baithak has **two implementations**. The **Python application came first**. The later **C11 Windows application** adds the native animated interface and a compact protocol while keeping peer-to-peer chat and file sharing.
 
-The Python version is the command-line implementation at the repository root (`src/`). It uses Python 3.11+ and a 20-byte big-endian protocol header (`!BBHII8s`). Features include reliable UDP transport, peer discovery, ordered group chat, private messages, distributed 64 KiB file chunks, replication, and fault-tolerant downloads.
+| | **C11 Windows app — current** | **Python app — earlier** |
+|---|---|---|
+| User interface | Native Win32 fireside GUI | Terminal CLI |
+| Network | UDP over a shared LAN | UDP over a shared LAN |
+| Peer identity | 1-byte numeric ID; up to 255 peers | 8-character text ID |
+| Packet header | 8 bytes | 20 bytes |
+| Chat | Group and one-to-one | Group and one-to-one |
+| Files | Chunked, hashed, distributed | Chunked, hashed, replicated |
+| Main guide | [C build and run guide](digital_baithak_c/README.md) | [Python quickstart](#python-reference-version) |
 
-- [Browse the Python source code](https://github.com/harryhassan/digital_baithak/tree/main/src)
-- [Python setup and usage](#python-quickstart)
-- [Project requirements](docs/se/SRS.md)
+<p><u>Python and C apps use different wire protocols.</u> They cannot join the same chat session.</p>
 
-## Python quickstart
+## 🪵 What you can do
 
-Requires Python 3.11+; install `pytest` only if you want to run the tests.
+- **Find peers** on the same reachable local network. Each participant appears by their chosen display name.
+- **Chat** in the shared Fireside or open a direct conversation with one person.
+- **Share files** using the file picker or drag and drop. Other peers browse and download announced files.
+- **Watch the room** update as people join or leave. The animated fire scene shows the people in the selected conversation.
+- **Verify transfers** using SHA-256 hashes for chunks and complete files.
 
-```bash
-git clone https://github.com/harryhassan/digital_baithak.git
-cd digital_baithak
-python -m src.cli.app --port 9001 --name Peer1 --shared-dir ./shared/peer1
+```mermaid
+flowchart LR
+    A[Choose a display name] --> B[Discover LAN peers]
+    B --> C{Choose conversation}
+    C -->|Fireside| D[Group chat]
+    C -->|Person| E[Private chat]
+    B --> F[Share file]
+    F --> G[Split into chunks]
+    G --> H[Place chunks on peers]
+    H --> I[Verify and download]
 ```
 
-Start additional peers on different ports. On a shared LAN they discover each other by UDP broadcast; alternatively, pass `--bootstrap 127.0.0.1:9001` to a joining peer. Type `/help` in the CLI to see commands for sharing, downloading, listing peers, and private messages.
+## 🚀 Run the Windows app
 
-Run the Python test suite with:
+### Use the ready-to-run executable
 
-```bash
+1. Download [`DigitalBaithak.exe`](digital_baithak_c/release/DigitalBaithak.exe).
+2. Run it on each Windows computer connected to the same reachable LAN.
+3. Enter a display name and approve the Windows Firewall prompt.
+4. Select **The Fireside** for group chat, or select a person for a direct conversation.
+
+> **Network note:** This app is LAN-only. Guest Wi-Fi isolation, VPN settings, or firewall rules can block peer traffic. It does not provide internet relays or NAT traversal.
+
+### Build from source
+
+Install Visual Studio 2022 Build Tools with **Desktop development with C++**, CMake, and the Windows SDK. Open Developer PowerShell in `digital_baithak_c`:
+
+```powershell
+cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake --build build --config Release
+ctest --test-dir build -C Release --output-on-failure
+```
+
+See the [C README](digital_baithak_c/README.md) for startup options, firewall recovery, sharing steps, and limits.
+
+## 📡 How peer sharing works
+
+```text
+JOIN + heartbeats  →  peer list and names  →  group / direct messages
+Share file         →  64 KiB chunks        →  SHA-256 verification
+                   →  rendezvous placement →  peer chunk storage
+Download           →  request chunks       →  rebuild and verify file
+```
+
+The C app assigns one balanced copy of each chunk when exactly two peers participate. With three or more peers, it places two distinct copies for recovery. Each packet uses a compact 8-byte header. See the [wire format and message flows](digital_baithak_c/docs/protocol.md).
+
+## 🗂️ Repository map
+
+```text
+digital_baithak/
+├── digital_baithak_c/       Current native Windows C app
+│   ├── src/                 GUI, UDP, membership, chat, protocol, storage
+│   ├── tests/               C protocol, discovery, chat, and file tests
+│   ├── docs/                Protocol and implementation notes
+│   └── release/             Windows executable
+├── src/                     Earlier Python implementation
+├── tests/                   Python test suite
+├── scripts/                 Python demo and benchmark runners
+└── docs/                    Requirements, architecture, and course reports
+```
+
+## 🧪 Verification
+
+The C project defines tests for packet handling, storage, networking, discovery, two-peer sharing, and replicated transfer recovery. The implementation report records the last measured run and its scope: tests use local UDP peers on one Windows machine. They do **not** prove behavior across separate laptops or every Wi-Fi/router configuration.
+
+The earlier Python test suite covers protocol and discovery, ordered chat, distributed storage, and fault-tolerant downloads. See the [Python testing instructions](#python-reference-version).
+
+## 🐍 Python reference version
+
+The Python implementation was the **previous version** and remains in the repository as a runnable CLI and reference design. It uses Python 3.11+, a 20-byte header, modular protocol/membership/chat/storage/transfer packages, and a terminal interface.
+
+Run it from the repository root:
+
+```powershell
+python -m pip install pytest
+python -m src.cli.app --port 9001 --name Peer1 --shared-dir .\shared\peer1
+```
+
+Run the Python tests:
+
+```powershell
 python -m pytest -v
 ```
 
-## Project documentation
+Browse the [Python source](src/), [protocol specification](docs/cn_report/PROTOCOL_SPEC.md), [architecture](docs/se/ARCHITECTURE_4PLUS1.md), and [requirements](docs/se/SRS.md).
 
-- [Software requirements](docs/se/SRS.md)
-- [Architecture](docs/se/ARCHITECTURE_4PLUS1.md)
-- [Python wire protocol](docs/cn_report/PROTOCOL_SPEC.md)
-- [C implementation report](digital_baithak_c/docs/implementation-report.md)
-- [C test/build configuration](digital_baithak_c/CMakeLists.txt)
+## 🧭 More project material
+
+- [C implementation report and test scope](digital_baithak_c/docs/implementation-report.md)
+- [C packet format and transfer flow](digital_baithak_c/docs/protocol.md)
+- [Python benchmark report](docs/cn_report/BENCHMARKS.md)
+- [Architecture decisions](docs/se/ADR/)
+- [Mermaid diagrams](docs/se/diagrams/)
+
+<p align="center"><sub>Digital Baithak — a shared fire, a shared chat, and files distributed across peers.</sub></p>

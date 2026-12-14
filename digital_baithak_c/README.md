@@ -1,10 +1,37 @@
 # Digital Baithak C
 
-Windows C11 peer chat and LAN file sharing. One executable includes the animated fireside interface, group chat, direct messages, peer list, file sharing, chunk storage, and downloads.
+<p align="center">
+  <strong>Native Windows LAN chat with an animated fireside room</strong><br>
+  <sub>Group chat • direct messages • distributed file sharing</sub>
+</p>
 
-## Build
+---
 
-Install Visual Studio 2022 Build Tools with **Desktop development with C++**, CMake, and Windows SDK. In Developer PowerShell:
+## ✨ Features
+
+- Native Win32 chat interface, animated fire, and one character per person in the active conversation.
+- LAN peer discovery with display names, online status, and join/leave notices.
+- Fireside group chat and one-to-one private messages.
+- File picker and drag-and-drop sharing, chunk replication, downloads, and SHA-256 checks.
+- Compact 8-byte protocol header and one-byte peer IDs, up to 255 peers.
+
+## 🚀 Run
+
+### Ready-to-run executable
+
+Run [`release/DigitalBaithak.exe`](release/DigitalBaithak.exe) on each Windows computer on the same reachable LAN. Enter a display name and allow the Windows Firewall prompt. Select **The Fireside** for group messages or a person for a direct conversation.
+
+If the firewall prompt was denied, run as administrator:
+
+```powershell
+DigitalBaithak.exe --allow-network
+```
+
+The app uses LAN UDP only. Wi-Fi client isolation, VPNs, or firewall policy can prevent peers from reaching each other. Internet-wide connections are not supported.
+
+### Build and test
+
+Install Visual Studio 2022 Build Tools with **Desktop development with C++**, CMake, and the Windows SDK. In Developer PowerShell, run:
 
 ```powershell
 cmake -S . -B build -G "Visual Studio 17 2022" -A x64
@@ -12,27 +39,38 @@ cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-Prebuilt Windows x64 app: [release/DigitalBaithak.exe](release/DigitalBaithak.exe). It has no external assets or DLLs; peers can run that executable directly. CMake also creates four test executables.
-
-## Join peers on one LAN
-
-Start one executable per person. Name prompt opens at startup. Set a known peer as bootstrap for easier discovery:
+Optional startup arguments:
 
 ```powershell
 build\Release\digital_baithak.exe --name Alice --port 9001
 build\Release\digital_baithak.exe --name Bob --port 9002 --bootstrap 192.168.1.20:9001
 ```
 
-On first launch, approve the Windows permission prompt. The app adds an inbound UDP rule for ports 9001–9010, limited to your local subnet. Discovery uses each adapter’s subnet broadcast and briefly probes small subnets when Wi-Fi drops broadcasts. If you declined permission, run `DigitalBaithak.exe --allow-network` as administrator to retry. Both laptops must share a reachable LAN; router client isolation blocks peer traffic. Internet-wide connectivity is not supported.
+## 📎 Share and download files
 
-The peer list supports 255 IDs; `00` means unassigned. People search by display name in the left panel. Click a name for direct chat or **The Fireside** for group chat. No group creation exists. Share files by clicking **Share file** or dragging files into the window. Sharing needs at least three online peers. On other laptops, click **Files**, select an announced file, then **Download to shared folder**. The app reconstructs it in `shared` beside the executable; replica chunks stay under `chunks` beside the executable.
+1. Keep at least one other peer online.
+2. Click **Share file** or drag a file into the app.
+3. On another peer, click **Files**, select the announced file, and download it.
+4. Find the result in `shared` beside the executable.
 
-## Storage and protocol
+Files split into 64 KiB chunks. With two peers, each chunk gets one balanced replica. With three or more peers, each chunk gets two distinct replicas. Chunks stay in `chunks` while the client runs and are deleted on clean exit.
 
-Files split into 64 KiB chunks, then into UDP-sized fragments. SHA-256 verifies each chunk and the completed file. Rendezvous scores rank candidate peers; a load-balancing pass assigns two distinct replicas per chunk. Download requests go to both planned holders and search current peers if a replica disappears. Per-client chunk files live in `chunks\peer_<id>_<process>` and are deleted on clean exit.
+## 📡 Protocol and diagrams
 
-Packet format, message types, and operation flows: [docs/protocol.md](docs/protocol.md). Design, tests, measured timings, and limits: [docs/implementation-report.md](docs/implementation-report.md).
+- [C wire protocol and operation flows](docs/protocol.md)
+- [Implementation report and verification scope](docs/implementation-report.md)
+- [Mermaid diagram source files](diagrams/)
 
-## Test
+Every packet uses an 8-byte header. Control messages use JSON; chunk data uses binary fragment metadata. SHA-256 checks each chunk and the reconstructed file. The complete manifest fits in one datagram, so practical file size is about 58 MiB.
 
-`test_network` covers ID assignment, group and direct messages, late-join ordering, and leave notification. `test_discovery` starts two unassigned peers together and checks unique IDs and mutual visibility. `test_transfer` starts four local UDP peers, shares eight 2 MiB files, checks two replicas and chunk cleanup, then removes one peer during a multi-source download and verifies the output hash and bytes.
+## 🧪 Tests
+
+Six CTest targets cover packet validation, chunk storage, chat and membership, simultaneous discovery, two-peer file sharing, and replicated recovery after peer loss. Tests run local UDP peers on one Windows machine. They do not establish connectivity across physical laptops or all router configurations.
+
+## ⚠️ Current limits
+
+- LAN only; no relay, NAT traversal, encryption, or peer authentication.
+- Up to 255 numeric peer IDs per session.
+- No congestion control or protection against malicious peers.
+
+<p align="center"><sub>See the repository <a href="../README.md">main README</a> for the earlier Python implementation and full project map.</sub></p>

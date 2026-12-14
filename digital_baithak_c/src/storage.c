@@ -34,7 +34,7 @@ static void rendezvous_order(const char *file, uint32_t chunk, DbPeer *peers, si
 }
 static int build_placements(const char *file, size_t chunks, DbPeer *peers, size_t count,
                             size_t **out) {
-    size_t *holders, *loads, order[DB_PEER_CAP], i, j, selected, best;
+    size_t *holders, *loads, order[DB_PEER_CAP], i, j, selected, best, replicas;
     if (!count || count > DB_PEER_CAP || count < 2)
         return 0;
     holders = (size_t *)malloc((chunks ? chunks : 1) * 2 * sizeof(*holders));
@@ -44,10 +44,13 @@ static int build_placements(const char *file, size_t chunks, DbPeer *peers, size
         free(loads);
         return 0;
     }
+    replicas = count >= 3 ? 2 : 1;
     for (i = 0; i < chunks; ++i) {
+        holders[i * 2] = DB_PEER_CAP;
+        holders[i * 2 + 1] = DB_PEER_CAP;
         rendezvous_order(file, (uint32_t)i, peers, count, order);
         selected = 0;
-        while (selected < 2) {
+        while (selected < replicas) {
             best = count;
             for (j = 0; j < count; ++j) {
                 size_t candidate = order[j], k;
@@ -772,9 +775,8 @@ int db_storage_share(DbStorage *s, const char *path) {
     uint8_t transfer[16];
     DbStoredFile *f;
     n = db_peer_snapshot(s->peers, peers, DB_PEER_CAP, NULL);
-    if (n < 3) {
-        fprintf(stderr,
-                "Share needs three online peers for two replicas without a full-file holder.\n");
+    if (n < 2) {
+        fprintf(stderr, "Share needs at least one other online peer.\n");
         return 0;
     }
     for (i = 0; i < n; i++)
@@ -815,6 +817,8 @@ int db_storage_share(DbStorage *s, const char *path) {
     for (i = 0; i < count; i++)
         for (j = 0; j < 2; j++) {
             size_t dest = holders[i * 2 + j];
+            if (dest == DB_PEER_CAP)
+                continue;
             if (dest == self) {
                 EnterCriticalSection(&s->lock);
                 if (!local_add(s, m.id, (uint32_t)i, chunks[i].data, chunks[i].size)) {
@@ -830,8 +834,8 @@ int db_storage_share(DbStorage *s, const char *path) {
                     goto fail;
             }
         }
-    printf("Shared %s (%zu chunks, two distinct replicas; sender stores only assigned chunks).\n",
-           m.name, count);
+    printf("Shared %s (%zu chunks, %s; sender stores only assigned chunks).\n", m.name, count,
+           n >= 3 ? "two distinct replicas" : "one balanced replica");
     free(holders);
     db_file_free(&m, chunks, count);
     return 1;
@@ -888,7 +892,7 @@ static void storage_rebalance_run(DbStorage *s) {
                 continue;
             for (h = 0; h < 2; h++) {
                 size_t target = holders[j * 2 + h];
-                if (target == self)
+                if (target == DB_PEER_CAP || target == self)
                     continue;
                 if (BCryptGenRandom(NULL, transfer, sizeof(transfer),
                                     BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0 ||

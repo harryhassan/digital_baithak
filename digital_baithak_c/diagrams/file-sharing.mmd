@@ -1,0 +1,17 @@
+flowchart TD
+    Share[Choose or drop file] --> Split[Split into 64 KiB chunks]
+    Split --> Hash[Hash file and each chunk with SHA-256]
+    Hash --> Manifest[Send file manifest]
+    Manifest --> Place{How many peers?}
+    Place -->|2 peers| One[Place one balanced copy per chunk]
+    Place -->|3 or more| Two[Place two distinct copies per chunk]
+    One --> Store[Send chunk fragments over UDP]
+    Two --> Store
+    Store --> Verify[Assemble and verify chunk hash]
+    Verify --> Disk[(Peer chunks directory)]
+    Request[Choose file to download] --> Ask[Request missing chunks from holders]
+    Ask --> Disk
+    Ask --> Fallback[Ask active peers if planned holder is unavailable]
+    Fallback --> VerifyDownload[Verify chunks and full-file hash]
+    Disk --> VerifyDownload
+    VerifyDownload --> Output[(Shared output directory)]
