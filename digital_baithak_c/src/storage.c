@@ -9,14 +9,17 @@ static void file_hash(const uint8_t*data,size_t n,char hex[65]){uint8_t d[32];db
 static void rendezvous_order(const char*file,uint32_t chunk,DbPeer*peers,size_t n,size_t*order){size_t i,j;uint8_t a[32],b[32];for(i=0;i<n;i++)order[i]=i;for(i=0;i<n;i++)for(j=i+1;j<n;j++){peer_score(file,chunk,peers[order[i]].id,a);peer_score(file,chunk,peers[order[j]].id,b);if(memcmp(b,a,32)>0){size_t t=order[i];order[i]=order[j];order[j]=t;}}}
 static int build_placements(const char *file, size_t chunks, DbPeer *peers, size_t count, size_t **out) {
     size_t *holders, *loads, order[DB_PEER_CAP], i, j, selected, best;
-    if (!count || count > DB_PEER_CAP || count < 2) return 0;
+    size_t replicas = count < 3 ? 1 : 2;
+    if (!count || count > DB_PEER_CAP) return 0;
     holders = (size_t *)malloc((chunks ? chunks : 1) * 2 * sizeof(*holders));
     loads = (size_t *)calloc(count, sizeof(*loads));
     if (!holders || !loads) { free(holders); free(loads); return 0; }
     for (i = 0; i < chunks; ++i) {
         rendezvous_order(file, (uint32_t)i, peers, count, order);
+        holders[i * 2] = DB_PEER_CAP;
+        holders[i * 2 + 1] = DB_PEER_CAP;
         selected = 0;
-        while (selected < 2) {
+        while (selected < replicas) {
             best = count;
             for (j = 0; j < count; ++j) {
                 size_t candidate = order[j], k;
@@ -55,9 +58,10 @@ void db_storage_wait(DbStorage*s){if(s&&s->rebalance_thread){WaitForSingleObject
 void db_storage_free(DbStorage*s){size_t i;db_storage_wait(s);for(i=0;i<s->file_count;i++)free(s->files[i].manifest.chunk_hashes);for(i=0;i<s->local_count;i++)free(s->local[i].data);for(i=0;i<32;i++){free(s->assemblies[i].data);free(s->assemblies[i].coverage);}if(s->downloads)for(i=0;i<DB_CHUNK_CAP;i++){free(s->downloads[i].data);free(s->downloads[i].coverage);}free(s->downloads);free(s->local);{char pattern[MAX_PATH];WIN32_FIND_DATAA data;HANDLE h;if(snprintf(pattern,sizeof(pattern),"%s\\*",s->chunk_directory)<(int)sizeof(pattern)&&(h=FindFirstFileA(pattern,&data))!=INVALID_HANDLE_VALUE){do{if(strcmp(data.cFileName,".")&&strcmp(data.cFileName,"..")){char path[MAX_PATH];snprintf(path,sizeof(path),"%s\\%s",s->chunk_directory,data.cFileName);DeleteFileA(path);}}while(FindNextFileA(h,&data));FindClose(h);}RemoveDirectoryA(s->chunk_directory);}DeleteCriticalSection(&s->lock);}
 size_t db_storage_files(DbStorage*s,DbManifest*out,size_t cap){size_t i,n=0;EnterCriticalSection(&s->lock);for(i=0;i<s->file_count&&n<cap;i++)if(s->files[i].used){out[n]=s->files[i].manifest;out[n].chunk_hashes=(char(*)[65])malloc(out[n].chunk_count?out[n].chunk_count*65:65);if(out[n].chunk_hashes){memcpy(out[n].chunk_hashes,s->files[i].manifest.chunk_hashes,(out[n].chunk_count?out[n].chunk_count:1)*65);n++;}}LeaveCriticalSection(&s->lock);return n;}
 int db_storage_share(DbStorage*s,const char*path){
-    DbManifest m;DbChunk*chunks=NULL;DbPeer peers[DB_PEER_CAP];size_t*holders=NULL;size_t count=0,i,j,n,self=DB_PEER_CAP;uint8_t transfer[16];DbStoredFile*f;
+    DbManifest m;DbChunk*chunks=NULL;DbPeer peers[DB_PEER_CAP];size_t*holders=NULL;size_t count=0,i,j,n,self=DB_PEER_CAP,replicas;uint8_t transfer[16];DbStoredFile*f;
     n=db_peer_snapshot(s->peers,peers,DB_PEER_CAP,NULL);
-    if(n<3){fprintf(stderr,"Share needs three online peers for two replicas without a full-file holder.\n");return 0;}
+    if(n<2){fprintf(stderr,"Connect at least one other peer before sharing a file.\n");return 0;}
+    replicas=n<3?1:2;
     for(i=0;i<n;i++)if(!_stricmp(peers[i].id,s->transport->id)){self=i;break;}
     if(self==DB_PEER_CAP||!db_file_split(path,&m,&chunks,&count)||!build_placements(m.id,count,peers,n,&holders)){db_file_free(&m,chunks,count);free(holders);return 0;}
     EnterCriticalSection(&s->lock);
@@ -66,8 +70,8 @@ int db_storage_share(DbStorage*s,const char*path){
     if(!f->manifest.chunk_hashes){LeaveCriticalSection(&s->lock);db_file_free(&m,chunks,count);free(holders);return 0;}
     memcpy(f->manifest.chunk_hashes,m.chunk_hashes,(count?count:1)*65);f->used=1;s->file_count++;LeaveCriticalSection(&s->lock);
     for(i=0;i<n;i++)if(i!=self&&!send_manifest(s,&m,&peers[i].address,1))goto fail;
-    for(i=0;i<count;i++)for(j=0;j<2;j++){size_t dest=holders[i*2+j];if(dest==self){EnterCriticalSection(&s->lock);if(!local_add(s,m.id,(uint32_t)i,chunks[i].data,chunks[i].size)){LeaveCriticalSection(&s->lock);goto fail;}LeaveCriticalSection(&s->lock);}else{if(BCryptGenRandom(NULL,transfer,sizeof(transfer),BCRYPT_USE_SYSTEM_PREFERRED_RNG)<0||!send_chunk_fragments(s,m.id,(uint32_t)i,&chunks[i],&peers[dest].address,DB_CHUNK_STORE,transfer,1))goto fail;}}
-    printf("Shared %s (%zu chunks, two distinct replicas; sender stores only assigned chunks).\n",m.name,count);
+    for(i=0;i<count;i++)for(j=0;j<replicas;j++){size_t dest=holders[i*2+j];if(dest==self){EnterCriticalSection(&s->lock);if(!local_add(s,m.id,(uint32_t)i,chunks[i].data,chunks[i].size)){LeaveCriticalSection(&s->lock);goto fail;}LeaveCriticalSection(&s->lock);}else{if(BCryptGenRandom(NULL,transfer,sizeof(transfer),BCRYPT_USE_SYSTEM_PREFERRED_RNG)<0||!send_chunk_fragments(s,m.id,(uint32_t)i,&chunks[i],&peers[dest].address,DB_CHUNK_STORE,transfer,1))goto fail;}}
+    printf("Shared %s (%zu chunks, %zu replica%s).\n",m.name,count,replicas,replicas==1?"":"s");
     free(holders);db_file_free(&m,chunks,count);return 1;
 fail:free(holders);db_file_free(&m,chunks,count);return 0;
 }
@@ -82,7 +86,7 @@ static void storage_rebalance_run(DbStorage*s){
             DbChunk copy;int have=0,assigned=(holders[j*2]==self||holders[j*2+1]==self),safe_to_remove=1;uint8_t transfer[16];size_t h;
             memset(&copy,0,sizeof(copy));EnterCriticalSection(&s->lock);{DbLocalChunk*c=find_chunk(s,m->id,(uint32_t)j);if(c){copy.index=(uint32_t)j;copy.size=c->size;copy.data=(uint8_t*)malloc(c->size?c->size:1);if(copy.data){memcpy(copy.data,c->data,c->size);strcpy(copy.sha256,c->sha256);have=1;}}}LeaveCriticalSection(&s->lock);
             if(!have)continue;
-            for(h=0;h<2;h++){size_t target=holders[j*2+h];if(target==self)continue;if(BCryptGenRandom(NULL,transfer,sizeof(transfer),BCRYPT_USE_SYSTEM_PREFERRED_RNG)<0||!send_chunk_fragments(s,m->id,(uint32_t)j,&copy,&peers[target].address,DB_CHUNK_STORE,transfer,1))safe_to_remove=0;}
+            for(h=0;h<2;h++){size_t target=holders[j*2+h];if(target==DB_PEER_CAP||target==self)continue;if(BCryptGenRandom(NULL,transfer,sizeof(transfer),BCRYPT_USE_SYSTEM_PREFERRED_RNG)<0||!send_chunk_fragments(s,m->id,(uint32_t)j,&copy,&peers[target].address,DB_CHUNK_STORE,transfer,1))safe_to_remove=0;}
             free(copy.data);if(!assigned&&safe_to_remove)local_remove(s,m->id,(uint32_t)j);
         }
         free(holders);free(m->chunk_hashes);

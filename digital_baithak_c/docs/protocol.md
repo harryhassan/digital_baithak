@@ -81,14 +81,14 @@ The chunk size is 65,536 bytes. Each fragment carries at most 59,892 data bytes,
 
 1. Read file in 64 KiB chunks. Calculate each chunk SHA-256 and the whole-file SHA-256. The whole-file hash is the file ID.
 2. Send `FILE_ANNOUNCE` to peers.
-3. Rank peers for every chunk by `SHA256(file ID : chunk index : peer ID)`. A load-balancing pass assigns each chunk to two distinct peers, using that ranking to break ties.
+3. Rank peers for every chunk by `SHA256(file ID : chunk index : peer ID)`. A load-balancing pass assigns one replica per chunk with two peers, or two distinct replicas with three or more.
 4. Send each assigned replica with reliable `CHUNK_STORE` fragments. Keep only chunks assigned to this peer in its local chunk directory.
 
-Sharing requires at least three online peers. This lets two replicas live on distinct peers while the balanced layout keeps every peer below the full file size.
+Sharing requires one other online peer. With two peers, placement uses one balanced replica per chunk so both peers hold only part of the file. With three or more peers, placement uses two replicas on distinct peers for crash recovery.
 
 ### Download and recovery
 
-1. Send `CHUNK_REQUEST` to both planned replicas for up to eight chunks at a time.
+1. Send `CHUNK_REQUEST` to each planned holder for up to eight chunks at a time.
 2. Assemble returned `CHUNK_DATA` fragments. Verify every chunk hash.
 3. If planned replicas do not answer, request those chunks from current peers; only peers holding a verified local chunk respond.
 4. Store verified chunks locally, assemble the destination file in order, then verify its whole-file SHA-256.
