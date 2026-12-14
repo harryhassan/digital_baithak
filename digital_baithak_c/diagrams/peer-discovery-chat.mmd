@@ -1,0 +1,16 @@
+sequenceDiagram
+    participant New as New peer
+    participant LAN as LAN broadcast
+    participant Existing as Existing peer
+    participant Chat as Chat module
+
+    New->>LAN: JOIN with unassigned ID 00
+    LAN-->>Existing: JOIN request
+    Existing->>Existing: Coordinator assigns free ID
+    Existing-->>New: ID_ASSIGN and PEER_LIST
+    New->>LAN: JOIN with assigned ID and display name
+    Existing-->>New: CHAT_SYNC baseline and file manifests
+    New-->>Existing: CHAT_SYNC reply
+    New->>Chat: Send group or private message
+    Chat-->>Existing: Reliable UDP packet
+    Existing-->>Chat: ACK

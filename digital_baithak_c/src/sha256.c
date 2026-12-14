@@ -1,8 +1,8 @@
 #include "sha256.h"
 #include <stdio.h>
 #ifdef _WIN32
-#include <bcrypt.h>
 #include <windows.h>
+#include <bcrypt.h>
 int db_sha256(const uint8_t *data, size_t size, uint8_t digest[32]) {
     BCRYPT_ALG_HANDLE a = NULL;
     BCRYPT_HASH_HANDLE h = NULL;

@@ -1,0 +1,20 @@
+flowchart LR
+    subgraph LAN[Reachable local network]
+        A[Windows peer A]
+        B[Windows peer B]
+        C[Windows peer C]
+        A <-->|UDP: discovery, chat, files| B
+        A <-->|UDP: discovery, chat, files| C
+        B <-->|UDP: discovery, chat, files| C
+    end
+
+    User[Person] --> GUI[Win32 GUI]
+    GUI --> Membership[Peer membership]
+    GUI --> Chat[Group and direct chat]
+    GUI --> Storage[Chunk storage and download]
+    Membership --> Transport[Reliable UDP transport]
+    Chat --> Transport
+    Storage --> Transport
+    Transport <--> A
+    Storage --> Chunks[(Local chunks)]
+    Storage --> Shared[(Downloaded files)]

@@ -1,7 +1,7 @@
 #include "firewall.h"
+#include <windows.h>
 #include <shellapi.h>
 #include <string.h>
-#include <windows.h>
 
 static const char *registry_key = "Software\\DigitalBaithak";
 

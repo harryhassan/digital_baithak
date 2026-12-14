@@ -1,6 +1,6 @@
 # Digital Baithak C: implementation and test report
 
-Date: 9 December 2026. This report covers the Windows C11 project in this folder.
+Date: 14 December 2026. This report covers the Windows C11 project in this folder.
 
 ## Design
 
@@ -8,7 +8,7 @@ Each Windows app is a UDP peer. No permanent server stores messages or files. A 
 
 Group chat sends each message to all known peers. Reliable UDP ACKs and retries handle packet loss. A separate per-sender sequence lets receivers buffer reordered messages. Direct messages target one peer ID.
 
-Files use 64 KiB chunks. Each manifest contains the file SHA-256 ID and each chunk hash. Rendezvous SHA-256 scores rank peers per chunk; a least-loaded pass assigns two distinct replicas. Three online peers are the minimum for sharing: two replicas can live on distinct peers while every peer stores less than the full file. A downloader requests eight chunks at a time from both planned holders. If a holder fails, it searches current peers. Verified chunks are stored under `chunks`; after clean exit the peer removes its own chunk directory.
+Files use 64 KiB chunks. Each manifest contains the file SHA-256 ID and each chunk hash. Rendezvous SHA-256 scores rank peers per chunk; a least-loaded pass assigns one balanced holder with two peers, or two distinct holders with three or more. A downloader requests eight chunks at a time from planned holders. If a holder fails, it searches current peers. Verified chunks are stored under `chunks`; after clean exit the peer removes its own chunk directory.
 
 ```mermaid
 flowchart LR
@@ -20,7 +20,7 @@ flowchart LR
 
 ## Verification
 
-The automated Windows test suite uses local Winsock UDP sockets. It runs four peers in one process, each sharing two generated 2 MiB files. It checks 256 unique chunks, exactly two replicas per chunk, balanced storage, chunk files on disk, and no peer holding a whole file. During a separate 2 MiB download it silently stops peer 2 without sending `LEAVE`. The other peers detect the missing heartbeats, the download completes from multiple providers, the output bytes and hash match, and the three remaining peers restore two replicas per chunk.
+The Windows test suite uses local Winsock UDP sockets. Its two-peer test shares and downloads an eight-chunk file, verifies one balanced copy per chunk, and checks the final SHA-256. Its four-peer test shares eight generated 2 MiB files, checks 256 unique chunks and two replicas per chunk, then removes one peer during a download and verifies recovery, output bytes, and hash.
 
 The discovery test starts two unassigned peers together, then checks that both receive different IDs and see each other. Chat tests cover automatic ID assignment, group and direct messages, join and leave notifications, late-join baselines, reordered sequence delivery, and duplicate suppression. Protocol and storage unit tests cover packet encoding, malformed input, SHA-256, chunk splitting, and file assembly.
 
@@ -31,19 +31,20 @@ cmake --build build-zig --clean-first
 ctest --test-dir build-zig --output-on-failure --timeout 180 --repeat until-fail:2
 ```
 
-Latest run passed all five tests. Test runtimes vary with UDP scheduling; chart shows that run’s per-test durations.
+The latest Windows run passed all six tests. Test runtimes vary with UDP scheduling.
+
+| Test | Coverage | Latest run |
+| --- | --- | ---: |
+| `protocol` | Packet encoding, decoding, validation, and SHA-256 | 0.09 s |
+| `storage` | Chunk splitting, hashing, and assembly | 0.08 s |
+| `network` | Membership, two-way group and private chat, ordering | 1.35 s |
+| `discovery` | Simultaneous peer startup and ID assignment | 0.70 s |
+| `two_peer_file` | Two-peer share, balanced chunks, download and hash | 1.16 s |
+| `transfer` | Four peers, replicated chunks, crash recovery | 13.38 s |
 
 | Test | What it covers | Latest observed run |
 | --- | --- | ---: |
-| `protocol` | Header encode/decode and validation | 0.02 s |
-| `storage` | Hashing, splitting, assembly | 0.05 s |
-| `network` | Membership, two-way group/DM, late join and ordering | 1.30 s |
-| `discovery` | Simultaneous unassigned peers, stable ID assignment and duplicate JOINs | 0.65 s |
-| `transfer` | Four peers, eight 2 MiB files, crash recovery and redistribution | 14.05 s |
-
-One direct crash-recovery run completed a 2 MiB output in 3.80 s using two providers. This includes local chunks and network retrieval; it is end-to-end completion time, not raw network throughput. The full transfer test also includes heartbeat expiry and replica redistribution.
-
-![Windows test runtimes](results.svg)
+Test runtimes vary with UDP scheduling. The tests validate multiple peers on one Windows host; they do not measure raw LAN throughput.
 
 ## Limits and next demo
 
