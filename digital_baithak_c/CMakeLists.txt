@@ -55,6 +55,9 @@ add_executable(
 target_link_libraries(test_network PRIVATE ws2_32)
 target_compile_definitions(test_network PRIVATE _CRT_SECURE_NO_WARNINGS WIN32_LEAN_AND_MEAN)
 target_compile_options(test_network PRIVATE "$<$<C_COMPILER_ID:MSVC>:/UNDEBUG>" "$<$<NOT:$<C_COMPILER_ID:MSVC>>:-UNDEBUG>")
+if(MSVC)
+  target_link_options(test_network PRIVATE "/STACK:4194304")
+endif()
 add_test(NAME network COMMAND test_network)
 add_executable(
   test_discovery

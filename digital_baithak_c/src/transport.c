@@ -1,4 +1,5 @@
 #include "db.h"
+#include <stdlib.h>
 #include <string.h>
 static int addr_equal(const struct sockaddr_in *a, const struct sockaddr_in *b) {
     return a->sin_family == b->sin_family && a->sin_port == b->sin_port &&

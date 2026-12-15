@@ -70,13 +70,16 @@ flowchart LR
 
 ### Build from source
 
-Install Visual Studio 2022 Build Tools with **Desktop development with C++**, CMake, and the Windows SDK. Open Developer PowerShell in `digital_baithak_c`:
+Install Visual Studio Community 2026 (or Build Tools 2026) with **Desktop development with C++**, MSVC, CMake, and the Windows SDK. Open **Developer PowerShell for VS 2026** in `digital_baithak_c`:
 
 ```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
+./build/Release/digital_baithak.exe
 ```
+
+Visual Studio 2022 users can replace the generator with `"Visual Studio 17 2022"`. On Windows PowerShell, run the executable as `build\Release\digital_baithak.exe`.
 
 See the [C README](digital_baithak_c/README.md) for startup options, firewall recovery, sharing steps, and limits.
 

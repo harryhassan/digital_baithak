@@ -43,7 +43,7 @@ typedef struct {
 struct GuiState {
     HWND window, entry, search, send, share, files;
     HICON icon;
-    HFONT regular, bold, small;
+    HFONT regular, bold, small_font;
     GuiBackend backend;
     GuiLine lines[256];
     size_t line_count;
@@ -150,7 +150,10 @@ static void chat_event(void *ctx, const DbChatMessage *m) {
 }
 static void peer_left(void *ctx, const char *id) {
     GuiState *g = (GuiState *)ctx;
+    DbPeer live[DB_PEER_CAP];
     (void)id;
+    if (db_peer_snapshot(&g->backend.peers, live, DB_PEER_CAP, NULL) <= 1)
+        InterlockedExchange(&g->backend.storage.session_reset_pending, 1);
     db_storage_rebalance(&g->backend.storage);
 }
 static void peer_joined(void *ctx, const char *id) {
@@ -236,7 +239,7 @@ static void draw_scene(HDC dc, int x, int y, int w, int h, int phase, size_t peo
     int cx = x + w * 52 / 100, ground = y + h - 37,
         size = people > 40 ? 6 : (people > 18 ? 8 : (people > 10 ? 12 : 18));
     size_t k, back_count = people > 2 ? people / 2 : 0, front_count = people - back_count;
-    static const COLORREF clothes[] = {C_BLUE,
+    static const COLORREF clothes[] = {RGB(87, 166, 226),
                                        RGB(65, 143, 101),
                                        RGB(121, 119, 73),
                                        RGB(143, 86, 104),
@@ -272,7 +275,7 @@ static void draw_scene(HDC dc, int x, int y, int w, int h, int phase, size_t peo
         draw_person(dc, px, yy, clothes[(back_count + k) % 6], size);
     }
     text_out(dc, "A little warmth. A lot of good company.", x + 18, y + h - 30, w - 36, 23,
-             RGB(205, 194, 163), app.small, DT_CENTER | DT_SINGLELINE);
+             RGB(205, 194, 163), app.small_font, DT_CENTER | DT_SINGLELINE);
 }
 
 static int contains_nocase(const char *text, const char *query) {
@@ -314,17 +317,17 @@ static void draw_scene_ui(GuiState *g, HDC dc, int w, int h) {
     rect_fill(dc, 0, 0, side, h, C_SIDE);
     draw_community_icon(dc, 23, 20, 52);
     text_out(dc, "BAITHAK", 86, 25, 145, 25, C_TEXT, g->bold, DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-    text_out(dc, "COMMUNITY CHAT", 87, 49, 145, 20, C_MUTED, g->small, DT_LEFT | DT_SINGLELINE);
+    text_out(dc, "COMMUNITY CHAT", 87, 49, 145, 20, C_MUTED, g->small_font, DT_LEFT | DT_SINGLELINE);
     line(dc, 20, 88, side - 20, 88, RGB(51, 68, 57), 1);
     circle(dc, 26, 100, 10, g->group_mode ? C_GREEN : C_MUTED);
     text_out(dc, "THE FIRESIDE · GROUP", 44, 96, 190, 24, C_TEXT, g->bold, DT_LEFT | DT_SINGLELINE);
     if (g->search)
         GetWindowTextA(g->search, query, sizeof(query));
-    text_out(dc, "PEOPLE", 22, 170, 130, 18, C_MUTED, g->small, DT_LEFT | DT_SINGLELINE);
+    text_out(dc, "PEOPLE", 22, 170, 130, 18, C_MUTED, g->small_font, DT_LEFT | DT_SINGLELINE);
     {
         char count[48];
         snprintf(count, sizeof(count), "%zu online", g->online_count + 1);
-        text_out(dc, count, side - 95, 170, 73, 18, C_MINT, g->small, DT_RIGHT | DT_SINGLELINE);
+        text_out(dc, count, side - 95, 170, 73, 18, C_MINT, g->small_font, DT_RIGHT | DT_SINGLELINE);
     }
     for (i = 0; i < g->online_count; i++) {
         if (!contains_nocase(g->online[i].name, query))
@@ -339,27 +342,27 @@ static void draw_scene_ui(GuiState *g, HDC dc, int w, int h) {
                        : ((i % 2) ? C_BLUE : C_GREEN));
             text_out(dc, g->online[i].name, 61, py + 2, side - 78, 22, C_TEXT, g->regular,
                      DT_LEFT | DT_SINGLELINE | DT_VCENTER);
-            text_out(dc, id_label, 61, py + 20, side - 78, 18, C_MUTED, g->small,
+            text_out(dc, id_label, 61, py + 20, side - 78, 18, C_MUTED, g->small_font,
                      DT_LEFT | DT_SINGLELINE);
         }
         shown++;
     }
     if (!shown)
         text_out(dc, query[0] ? "No matching people" : "Only you, for now", 24, 201, side - 48, 44,
-                 C_MUTED, g->small, DT_LEFT | DT_WORDBREAK);
+                 C_MUTED, g->small_font, DT_LEFT | DT_WORDBREAK);
     rect_fill(dc, side, 0, w - side, head, RGB(20, 31, 26));
     line(dc, side, head, w, head, RGB(44, 60, 50), 1);
     if (g->group_mode) {
         text_out(dc, "The Fireside", side + 27, 15, 350, 27, C_TEXT, g->bold,
                  DT_LEFT | DT_SINGLELINE);
         text_out(dc, "One community · everyone online can join", side + 28, 43, 480, 20, C_MUTED,
-                 g->small, DT_LEFT | DT_SINGLELINE);
+                 g->small_font, DT_LEFT | DT_SINGLELINE);
     } else {
         char fallback[64];
         text_out(dc, display_name(g, g->active_peer, fallback), side + 27, 15, 350, 27, C_TEXT,
                  g->bold, DT_LEFT | DT_SINGLELINE);
         text_out(dc, "Private conversation · only you and this person", side + 28, 43, 500, 20,
-                 C_MUTED, g->small, DT_LEFT | DT_SINGLELINE);
+                 C_MUTED, g->small_font, DT_LEFT | DT_SINGLELINE);
     }
     {
         int feed_top = head + 15, feed_bottom = scene_y - 10,
@@ -372,18 +375,18 @@ static void draw_scene_ui(GuiState *g, HDC dc, int w, int h) {
             GuiLine *l = &g->lines[history[history_count - shown + i]];
             int py = feed_top + (int)i * 54;
             if (l->system) {
-                text_out(dc, l->text, side + 22, py + 7, w - side - 44, 38, C_MINT, g->small,
+                text_out(dc, l->text, side + 22, py + 7, w - side - 44, 38, C_MINT, g->small_font,
                          DT_CENTER | DT_VCENTER | DT_WORDBREAK);
                 continue;
             }
             round_fill(dc, side + 18, py, w - side - 36, 48, 12,
                        l->private_message ? RGB(43, 56, 75) : C_PANEL);
             text_out(dc, l->private_message ? "PRIVATE" : "GROUP", side + 30, py + 5, 70, 16,
-                     l->private_message ? C_BLUE : C_GREEN, g->small, DT_LEFT | DT_SINGLELINE);
+                     l->private_message ? C_BLUE : C_GREEN, g->small_font, DT_LEFT | DT_SINGLELINE);
             {
                 char fallback[64];
                 text_out(dc, display_name(g, l->sender, fallback), side + 105, py + 5,
-                         w - side - 140, 16, C_MUTED, g->small, DT_LEFT | DT_SINGLELINE);
+                         w - side - 140, 16, C_MUTED, g->small_font, DT_LEFT | DT_SINGLELINE);
             }
             text_out(dc, l->text, side + 30, py + 21, w - side - 60, 23, C_TEXT, g->regular,
                      DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);

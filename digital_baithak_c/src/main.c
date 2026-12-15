@@ -25,8 +25,11 @@ static void show_message(void *ctx, const DbChatMessage *m) {
 }
 static void peer_left(void *ctx, const char *id) {
     DbApp *a = (DbApp *)ctx;
+    DbPeer live[DB_PEER_CAP];
     printf("Peer left: %s\n", id);
     fflush(stdout);
+    if (db_peer_snapshot(&a->peers, live, DB_PEER_CAP, NULL) <= 1)
+        InterlockedExchange(&a->storage.session_reset_pending, 1);
     db_storage_rebalance(&a->storage);
 }
 static void peer_joined(void *ctx, const char *id) {
