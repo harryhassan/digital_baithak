@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -25,6 +26,12 @@ class FakeChat:
     def send_message(self, text: str) -> None:
         self.group_messages.append(text)
 
+    def send_message_with_delivery(self, text: str):
+        from types import SimpleNamespace
+
+        self.group_messages.append(text)
+        return SimpleNamespace(chat_seq=1, sent_peer_ids=("REMOTE01",), failed_peer_ids=())
+
     def send_private_message(self, peer_id: str, text: str) -> None:
         self.private_messages.append((peer_id, text))
 
@@ -32,7 +39,12 @@ class FakeChat:
 class FakePeerCLI:
     def __init__(self, **_kwargs) -> None:
         self.transport = SimpleNamespace(sender_id="LOCAL001", port=9001)
-        self.peer_table = SimpleNamespace(get_active_peers=lambda **_kwargs: [])
+        self.peer_table = SimpleNamespace(
+            get_active_peers=lambda **_kwargs: [
+                SimpleNamespace(peer_id="REMOTE01", display_name="Remote")
+            ],
+            get_peer=lambda _peer_id: None,
+        )
         self.registry = SimpleNamespace(
             to_json=lambda: json.dumps(
                 {
@@ -47,6 +59,10 @@ class FakePeerCLI:
             )
         )
         self.chat = FakeChat()
+        self.commands = SimpleNamespace(on_share_progress=None)
+
+    def broadcast_transfer_status(self, *_args) -> None:
+        pass
 
     def start(self) -> None:
         pass
@@ -90,7 +106,27 @@ def test_gui_renders_group_chat_and_refreshes_manifest_list(qapp, monkeypatch) -
 
         window.message_input.setText("Reply to everyone")
         window._send_message()
+        deadline = time.monotonic() + 1
+        while not window.peer.chat.group_messages and time.monotonic() < deadline:
+            qapp.processEvents()
+            time.sleep(0.005)
         assert window.peer.chat.group_messages == ["Reply to everyone"]
         assert "Reply to everyone" in window.chat_view.toPlainText()
+
+        window._update_upload_progress("transfer-1", "large.bin", 50, 100, "uploading")
+        assert window.upload_progress.value() == 50
+        assert not window.upload_progress.isHidden()
+
+        window._update_remote_transfer(
+            {
+                "sender_id": "REMOTE01",
+                "transfer_id": "transfer-2",
+                "filename": "remote.zip",
+                "state": "uploading",
+                "completed_bytes": 50,
+                "total_bytes": 100,
+            }
+        )
+        assert "REMOTE01 is uploading remote.zip (50%)" in window.remote_activity_label.text()
     finally:
         window.close()

@@ -478,6 +478,15 @@ def test_two_peer_mode_keeps_one_balanced_copy_per_chunk():
     with pytest.raises(ReplicaPlacementError, match="at least two"):
         no_remote_peers.plan_placement(3)
 
+    three_peer_table = PeerTable()
+    three_peer_table.upsert_peer("PEER0001", "127.0.0.1", 9001)
+    three_peer_table.upsert_peer("PEER0002", "127.0.0.1", 9002)
+    three_peer_manager = ReplicaManager(
+        FakeReliableTransport("LOCAL001"), three_peer_table, ManifestRegistry()
+    )
+    tiny_file_plan = three_peer_manager.plan_placement(2)
+    assert all(len(holders) == 2 for holders in tiny_file_plan.values())
+
 
 def test_two_peer_share_registers_one_holder_for_each_chunk():
     peer_ids = ["PEER0001", "PEER0002"]
@@ -495,6 +504,76 @@ def test_two_peer_share_registers_one_holder_for_each_chunk():
     assert set(managers[peer_ids[0]].chunk_store) | set(managers[peer_ids[1]].chunk_store) == {
         (manifest.file_id, index) for index in range(2)
     }
+
+
+def test_upload_replans_when_a_replica_stops_acknowledging_mid_chunk():
+    peer_ids = ["PEER0001", "PEER0002", "PEER0003", "PEER0004"]
+    addresses, transports, tables, registries, managers = make_routed_cluster(peer_ids)
+
+    class DropsFirstReplicaAck(RoutedFakeReliableTransport):
+        def __init__(self):
+            super().__init__(peer_ids[0], addresses[peer_ids[0]])
+            self.routes = transports[peer_ids[0]].routes
+            self.dropped = False
+
+        def wait_for_ack(self, seq_num, timeout=None):
+            packet, address = self.sent[seq_num - 1]
+            if (
+                not self.dropped
+                and packet.msg_type == MsgType.CHUNK_STORE
+                and address == addresses[peer_ids[1]]
+            ):
+                self.dropped = True
+                return False
+            return True
+
+    flaky_transport = DropsFirstReplicaAck()
+    managers[peer_ids[0]]._transport = flaky_transport
+    contents = b"x" * CHUNK_SIZE
+    manifest = make_sized_manifest([contents])
+    progress = []
+
+    assignments = managers[peer_ids[0]].replicate_file(
+        manifest,
+        [contents],
+        progress_callback=lambda current, total, state: progress.append(
+            (current, total, state)
+        ),
+    )
+
+    assert flaky_transport.dropped
+    assert tables[peer_ids[0]].get_peer(peer_ids[1]) is None
+    assert len(assignments[0]) == 2
+    assert peer_ids[1] not in registries[peer_ids[0]].get_chunk_holders(
+        manifest.file_id, 0
+    )
+    assert progress[-1] == (CHUNK_SIZE, CHUNK_SIZE, "completed")
+    assert any(state == "retrying" for _current, _total, state in progress)
+
+
+def test_failed_two_peer_upload_discards_incomplete_manifest_and_local_chunks():
+    peer_ids = ["PEER0001", "PEER0002"]
+    addresses, transports, tables, registries, managers = make_routed_cluster(peer_ids)
+
+    class DropsEveryReplicaAck(RoutedFakeReliableTransport):
+        def __init__(self):
+            super().__init__(peer_ids[1], addresses[peer_ids[1]])
+            self.routes = transports[peer_ids[1]].routes
+
+        def wait_for_ack(self, seq_num, timeout=None):
+            return False
+
+    flaky_transport = DropsEveryReplicaAck()
+    manager = managers[peer_ids[1]]
+    manager._transport = flaky_transport
+    contents = b"incomplete transfer"
+    manifest = make_sized_manifest([contents])
+
+    with pytest.raises(ReplicaPlacementError, match="at least two"):
+        manager.replicate_file(manifest, [contents])
+
+    assert registries[peer_ids[1]].get_manifest(manifest.file_id) is None
+    assert not manager.chunk_store
 
 
 def test_replica_manager_syncs_manifests_and_balanced_chunks_on_peer_join():

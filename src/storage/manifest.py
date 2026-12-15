@@ -188,6 +188,11 @@ class ManifestRegistry:
                 for holders in manifest.chunk_locations.values():
                     holders.discard(peer_id)
 
+    def remove_manifest(self, file_id: str) -> None:
+        """Remove a manifest and its holder index after an aborted local upload."""
+        with self._lock:
+            self._manifests.pop(file_id, None)
+
     def get_manifest(self, file_id: str) -> FileManifest | None:
         """Return a detached snapshot, or ``None`` when the ID is unknown."""
         with self._lock:

@@ -104,8 +104,9 @@ receiver.
 | `0x09` | `CHUNK_REQUEST` | JSON | Request a chunk from a holder. |
 | `0x0A` | `CHUNK_DATA` | Binary envelope + bytes | Return a chunk or chunk fragment to a requester. |
 | `0x0B` | `PRIVATE_MSG` | JSON | Reliable one-to-one chat text. |
+| `0x0C` | `TRANSFER_STATUS` | JSON | Best-effort upload progress/status notification to active peers. |
 
-All message types except `ACK` and `HEARTBEAT` are reliable and require a
+All message types except `ACK`, `HEARTBEAT`, and `TRANSFER_STATUS` are reliable and require a
 message-level ACK. `LEAVE` is reliable when possible but recipients must also
 expire peers using heartbeats if it is lost. `ACK` and `HEARTBEAT` are never
 ACKed. The receiver sends an `ACK` after validating and accepting a reliable
@@ -113,6 +114,13 @@ packet (including a valid duplicate). The ACK header's `seq_num` is copied from
 the packet being acknowledged; its `sender_id` is the acknowledging peer. The
 ACK payload is zero bytes. Match an ACK against both the acknowledging peer and
 the outstanding sequence number.
+
+`TRANSFER_STATUS` is a best-effort JSON event with `transfer_id`, `filename`,
+`direction` (`upload`), `state` (`uploading`, `retrying`, `completed`, or
+`failed`), `completed_bytes`, and `total_bytes`. It is sent to currently active
+peers while an upload runs. It is informational and never affects replica
+placement or file validity; peers that miss an event see the next progress
+update or the final status.
 
 ## 3. JSON encoding and schemas
 

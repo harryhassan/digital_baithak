@@ -7,6 +7,7 @@ import os
 import shlex
 from pathlib import Path
 from typing import Callable, TextIO
+import uuid
 
 from src.chat.chat_manager import ChatManager
 from src.membership.peer_table import PeerTable
@@ -49,6 +50,7 @@ class CommandProcessor:
         self.chunker = chunker or FileChunker()
         self.on_leave = on_leave
         self.output = output or (lambda message: print(message, flush=True))
+        self.on_share_progress: Callable[[str, str, int, int, str], None] | None = None
 
     def execute(self, line: str) -> bool:
         """Execute a line; return ``False`` when the CLI should exit."""
@@ -135,7 +137,37 @@ class CommandProcessor:
             total_chunks=len(chunks),
             chunk_hashes=[chunk.sha256 for chunk in chunks],
         )
-        assignments = self.replicas.replicate_file(manifest, chunks)
+        transfer_id = uuid.uuid4().hex
+        completed_bytes = 0
+
+        def report_progress(current: int, total: int, state: str) -> None:
+            nonlocal completed_bytes
+            completed_bytes = current
+            if self.on_share_progress is not None:
+                self.on_share_progress(
+                    transfer_id,
+                    path.name,
+                    current,
+                    total,
+                    state,
+                )
+
+        try:
+            assignments = self.replicas.replicate_file(
+                manifest,
+                chunks,
+                progress_callback=report_progress,
+            )
+        except Exception:
+            if self.on_share_progress is not None:
+                self.on_share_progress(
+                    transfer_id,
+                    path.name,
+                    completed_bytes,
+                    manifest.file_size,
+                    "failed",
+                )
+            raise
         self.output(f"Shared {path.name} as {file_id} ({len(assignments)} chunks).")
 
     def _show_files(self) -> None:

@@ -34,3 +34,4 @@ class MsgType(IntEnum):
     CHUNK_REQUEST = 0x09
     CHUNK_DATA = 0x0A
     PRIVATE_MSG = 0x0B
+    TRANSFER_STATUS = 0x0C

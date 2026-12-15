@@ -185,8 +185,21 @@ python -m pip install -r requirements-build.txt
 ```
 
 The executable is a one-file GUI build; use a separate port for each copy.
-Build output under `dist/` is ignored by Git, while the script and dependency
-files are tracked so the executable can be rebuilt locally.
+The standalone Windows file is `dist\DigitalBaithakPython.exe`; run it directly
+or from PowerShell with a different port and shared folder for each peer. It
+bundles Python and PySide6, so recipient Windows x64 PCs do not need a separate
+Python installation. To make or update the EXE, use the commands above; build
+output under `dist/` is ignored by Git, while the script and dependency files
+are tracked so the executable can be rebuilt locally. This GUI/EXE connects to
+Python peers only; the C GUI uses a separate wire protocol.
+
+The GUI reports message delivery acknowledgments, shows file upload progress,
+and notifies connected peers when an upload starts, advances, completes, or
+fails. A peer that leaves during upload is removed from the placement set and
+the sender retries with the remaining peers. If fewer than two distinct peers
+remain, the upload stops and the incomplete new manifest is discarded. With
+exactly two peers, each chunk has one copy; both must remain online for the
+file to stay downloadable. Three or more peers allow two copies per chunk.
 
 Browse the [Python source](src/), [protocol specification](docs/cn_report/PROTOCOL_SPEC.md), [architecture](docs/se/ARCHITECTURE_4PLUS1.md), and [requirements](docs/se/SRS.md).
 

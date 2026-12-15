@@ -109,6 +109,7 @@ class PeerCLI:
 
         self.transport = transport or ReliableUDPSocket(port=port)
         self.peer_table = PeerTable()
+        self.on_transfer_status = None
         self.registry = ManifestRegistry()
         self.download_registry = _PeerAwareManifestRegistry(
             self.registry, self.peer_table, self.transport.sender_id, self.transport.port
@@ -126,6 +127,7 @@ class PeerCLI:
             chunk_store={},
         )
         self.transport.register_handler(MsgType.CHUNK_REQUEST, self._handle_chunk_request)
+        self.transport.register_handler(MsgType.TRANSFER_STATUS, self._handle_transfer_status)
         self.fault_handler = DownloadFaultHandler(
             self.download_registry,
             self.heartbeat,
@@ -162,6 +164,32 @@ class PeerCLI:
             on_leave=self.stop,
             output=self.write_line,
         )
+
+    def broadcast_transfer_status(
+        self,
+        transfer_id: str,
+        filename: str,
+        completed_bytes: int,
+        total_bytes: int,
+        state: str,
+    ) -> None:
+        """Notify active peers about local upload progress using best-effort UDP."""
+        payload = {
+            "transfer_id": transfer_id,
+            "filename": filename,
+            "direction": "upload",
+            "state": state,
+            "completed_bytes": completed_bytes,
+            "total_bytes": total_bytes,
+        }
+        for peer in self.peer_table.get_active_peers(exclude_peer_id=self.transport.sender_id):
+            try:
+                self.transport.send_unreliable(
+                    Packet.from_json(MsgType.TRANSFER_STATUS, 0, self.transport.sender_id, payload),
+                    peer.address,
+                )
+            except (OSError, RuntimeError, ValueError):
+                continue
 
     def start(self) -> None:
         """Announce this peer to the LAN and optional bootstrap peer."""
@@ -252,6 +280,46 @@ class PeerCLI:
                 self.transport.send_reliable(response, address)
         except (KeyError, TypeError, ValueError, OSError, RuntimeError):
             return
+
+    def _handle_transfer_status(self, packet: Packet, _address: Address) -> None:
+        """Validate remote upload activity before exposing it to a UI callback."""
+        try:
+            payload = packet.json_payload()
+            transfer_id = payload["transfer_id"]
+            filename = payload["filename"]
+            direction = payload["direction"]
+            state = payload["state"]
+            completed = payload["completed_bytes"]
+            total = payload["total_bytes"]
+            if (
+                not isinstance(transfer_id, str)
+                or not transfer_id
+                or not isinstance(filename, str)
+                or not filename
+                or direction != "upload"
+                or state not in {"uploading", "retrying", "completed", "failed"}
+                or isinstance(completed, bool)
+                or not isinstance(completed, int)
+                or isinstance(total, bool)
+                or not isinstance(total, int)
+                or total < 0
+                or not 0 <= completed <= total
+            ):
+                return
+        except (KeyError, TypeError, ValueError):
+            return
+        if self.on_transfer_status is not None:
+            self.on_transfer_status(
+                {
+                    "sender_id": packet.sender_id,
+                    "transfer_id": transfer_id,
+                    "filename": filename,
+                    "direction": direction,
+                    "state": state,
+                    "completed_bytes": completed,
+                    "total_bytes": total,
+                }
+            )
 
 
 def _parse_bootstrap(value: str) -> Address:

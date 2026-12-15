@@ -67,6 +67,7 @@ def test_msg_type_enum_values() -> None:
         "CHUNK_REQUEST": 0x09,
         "CHUNK_DATA": 0x0A,
         "PRIVATE_MSG": 0x0B,
+        "TRANSFER_STATUS": 0x0C,
     }
     assert {m.name: m.value for m in MsgType} == expected
 
@@ -665,7 +666,9 @@ def test_four_peer_cross_module_integration_and_clean_shutdown() -> None:
         for tbl in tables:
             assert len(tbl.get_active_peers()) == 3
 
-        chats[0].send_message("hello baithak")
+        report = chats[0].send_message_with_delivery("hello baithak")
+        assert set(report.sent_peer_ids) == set(peer_ids[1:])
+        assert report.failed_peer_ids == ()
         for idx in (1, 2, 3):
             assert group_done[idx].wait(timeout=2.0)
 
