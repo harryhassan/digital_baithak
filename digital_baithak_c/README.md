@@ -53,6 +53,13 @@ build\Release\digital_baithak.exe --name Bob --port 9002 --bootstrap 192.168.1.2
 3. On another peer, click **Files**, select the announced file, and download it.
 4. Find the result in `shared` beside the executable.
 
+If a share fails partway through, the app clears that attempt's local partial
+manifest and chunk cache so you can retry after peers reconnect. A failed
+attempt may already have announced the manifest to other peers; they accept a
+repeat announcement for the same file. Keep enough peers online for the
+replication mode you need: with two peers each chunk has one copy, while three
+or more peers allow two distinct copies.
+
 Files split into 64 KiB chunks. With two peers, each chunk gets one balanced replica. With three or more peers, each chunk gets two distinct replicas. Chunks stay in `chunks` while the client runs and are deleted on clean exit.
 
 ## 📡 Protocol and diagrams
@@ -71,6 +78,8 @@ Six CTest targets cover packet validation, chunk storage, chat and membership, s
 
 - LAN only; no relay, NAT traversal, encryption, or peer authentication.
 - Up to 255 numeric peer IDs per session.
+- A complete manifest is sent in one datagram, so files larger than about 58 MiB
+  cannot currently be announced.
 - No congestion control or protection against malicious peers.
 
 <p align="center"><sub>See the repository <a href="../README.md">main README</a> for the earlier Python implementation and full project map.</sub></p>

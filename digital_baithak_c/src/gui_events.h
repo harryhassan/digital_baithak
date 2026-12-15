@@ -24,7 +24,7 @@ static LRESULT CALLBACK gui_window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         g->bold = CreateFontA(20, 0, 0, 0, FW_SEMIBOLD, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                               OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                               DEFAULT_PITCH | FF_DONTCARE, "Segoe UI");
-        g->small = CreateFontA(13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
+        g->small_font = CreateFontA(13, 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE, DEFAULT_CHARSET,
                                OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS, CLEARTYPE_QUALITY,
                                DEFAULT_PITCH | FF_DONTCARE, "Segoe UI");
         edit_brush = CreateSolidBrush(RGB(37, 51, 44));
@@ -45,7 +45,7 @@ static LRESULT CALLBACK gui_window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             CreateWindowExA(0, "BUTTON", "Files", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                             0, 0, 0, 0, hwnd, (HMENU)ID_FILES, GetModuleHandleA(NULL), NULL);
         SendMessageA(g->entry, WM_SETFONT, (WPARAM)g->regular, TRUE);
-        SendMessageA(g->search, WM_SETFONT, (WPARAM)g->small, TRUE);
+        SendMessageA(g->search, WM_SETFONT, (WPARAM)g->small_font, TRUE);
         old_entry_proc = (WNDPROC)SetWindowLongPtrA(g->entry, GWLP_WNDPROC, (LONG_PTR)entry_proc);
         DragAcceptFiles(hwnd, TRUE);
         SetTimer(hwnd, 1, TICK_MS, NULL);
@@ -150,7 +150,7 @@ static LRESULT CALLBACK gui_window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
         round_fill(d->hDC, d->rcItem.left, d->rcItem.top, d->rcItem.right - d->rcItem.left,
                    d->rcItem.bottom - d->rcItem.top, 10, col);
         text_out(d->hDC, label, d->rcItem.left, d->rcItem.top, d->rcItem.right - d->rcItem.left,
-                 d->rcItem.bottom - d->rcItem.top, C_TEXT, g->small,
+                 d->rcItem.bottom - d->rcItem.top, C_TEXT, g->small_font,
                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         return TRUE;
     }
@@ -193,7 +193,7 @@ static LRESULT CALLBACK gui_window_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM l
             db_peers_free(&g->backend.peers);
             DeleteObject(g->regular);
             DeleteObject(g->bold);
-            DeleteObject(g->small);
+            DeleteObject(g->small_font);
             DeleteObject(edit_brush);
             if (g->icon)
                 DestroyIcon(g->icon);

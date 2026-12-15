@@ -18,6 +18,7 @@ from src.membership.peer_table import PeerInfo, PeerTable
 from src.protocol.constants import (
     CHUNK_SIZE,
     HEADER_SIZE,
+    MAX_UDP_DATAGRAM_SIZE,
     MAX_UDP_PAYLOAD,
     REPLICATION_FACTOR,
     MsgType,
@@ -29,7 +30,7 @@ from src.storage.manifest import FileManifest, ManifestRegistry
 Address = tuple[str, int]
 _FRAGMENT_HEADER = struct.Struct("!32sI32sI16sHHII")
 _FRAGMENT_HEADER_SIZE = _FRAGMENT_HEADER.size
-_MAX_FRAGMENT_DATA = MAX_UDP_PAYLOAD - HEADER_SIZE - _FRAGMENT_HEADER_SIZE
+_MAX_FRAGMENT_DATA = min(MAX_UDP_PAYLOAD, MAX_UDP_DATAGRAM_SIZE) - HEADER_SIZE - _FRAGMENT_HEADER_SIZE
 _MAX_PENDING_TRANSFERS = 512
 _ASSEMBLY_TTL_SECONDS = 60.0
 
@@ -63,6 +64,10 @@ class _FragmentAssembly:
 
 class ReplicaPlacementError(RuntimeError):
     """Raised when a file cannot be placed at its required replica count."""
+
+    def __init__(self, message: str, peer_ids: Sequence[str] = ()) -> None:
+        super().__init__(message)
+        self.peer_ids = tuple(peer_ids)
 
 
 class ReplicaManager:
@@ -119,13 +124,17 @@ class ReplicaManager:
             for peer in self._peer_table.get_active_peers(exclude_peer_id=self._transport.sender_id)
         )
         ordered_ids = sorted(peer_ids)
-        if len(ordered_ids) < self._replication_factor:
+        if len(ordered_ids) < 2:
             raise ReplicaPlacementError(
-                f"Need {self._replication_factor} distinct active peers; found {len(ordered_ids)}"
+                f"Sharing needs at least two distinct active peers; found {len(ordered_ids)}"
             )
+        # With exactly two peers, keep one balanced copy of each chunk. This
+        # degraded mode lets peers share and download while both are online;
+        # normal two-copy fault tolerance resumes automatically at 3+ peers.
+        target_replicas = min(self._replication_factor, len(ordered_ids) - 1)
         if total_chunks > 1:
             max_chunks_per_peer = total_chunks - 1
-            if total_chunks * self._replication_factor > len(ordered_ids) * max_chunks_per_peer:
+            if total_chunks * target_replicas > len(ordered_ids) * max_chunks_per_peer:
                 raise ReplicaPlacementError(
                     "Active peer count cannot meet the replica target while keeping each peer "
                     "from holding every chunk"
@@ -145,8 +154,8 @@ class ReplicaManager:
                 peer_id
                 for peer_id in candidates
                 if total_chunks <= 1 or loads[peer_id] < total_chunks - 1
-            ][: self._replication_factor]
-            if len(selected) < self._replication_factor:
+            ][:target_replicas]
+            if len(selected) < target_replicas:
                 raise ReplicaPlacementError("Unable to find a valid replica placement")
             assignments[chunk_index] = tuple(selected)
             for peer_id in selected:
@@ -179,14 +188,31 @@ class ReplicaManager:
                     self._send_chunk(manifest, chunk_index, data, peer_id, peer.address)
                 self._registry.add_chunk_holder(manifest.file_id, chunk_index, peer_id)
 
+        required_replicas = len(next(iter(assignments.values()), ()))
         under_replicated = any(
             len(self._registry.get_chunk_holders(manifest.file_id, chunk_index))
-            < self._replication_factor
+            < required_replicas
             for chunk_index in range(manifest.total_chunks)
         )
         if under_replicated:
             raise ReplicaPlacementError("Manifest still has chunks below the replica target")
-        self._broadcast_manifest(manifest)
+        announced = self._registry.get_manifest(manifest.file_id)
+        try:
+            self._broadcast_manifest(announced or manifest)
+        except ReplicaPlacementError as exc:
+            failed_ids = {self._canonical_peer_id(peer_id) for peer_id in exc.peer_ids}
+            if not failed_ids:
+                raise
+            for peer in self._peer_table.get_active_peers(
+                exclude_peer_id=self._transport.sender_id
+            ):
+                if self._canonical_peer_id(peer.peer_id) in failed_ids:
+                    self._peer_table.remove_peer(peer.peer_id)
+            for peer_id in exc.peer_ids:
+                self._registry.remove_peer_from_all(peer_id)
+            for chunk_index in range(len(normalized)):
+                self.chunk_store.pop((manifest.file_id, chunk_index), None)
+            return self.replicate_file(manifest, normalized)
         return assignments
 
     def get_chunk(self, file_id: str, chunk_index: int) -> bytes | None:
@@ -406,13 +432,42 @@ class ReplicaManager:
             seq_num = self._transport.send_reliable(packet, address)
             if not self._transport.wait_for_ack(seq_num, timeout=self._ack_timeout):
                 raise ReplicaPlacementError(
-                    f"No reliable ACK storing chunk {chunk_index} on peer {peer_id}"
+                    f"No reliable ACK storing chunk {chunk_index}, fragment "
+                    f"{fragment_index + 1}/{fragment_count}, on peer {peer_id}"
                 )
 
-    def _broadcast_manifest(self, manifest: FileManifest) -> None:
+    def _broadcast_manifest(self, manifest: FileManifest) -> tuple[str, ...]:
         payload = self._manifest_payload(manifest)
+        required_holders = {
+            self._canonical_peer_id(peer_id)
+            for peer_ids in manifest.chunk_locations.values()
+            for peer_id in peer_ids
+            if self._canonical_peer_id(peer_id)
+            != self._canonical_peer_id(self._transport.sender_id)
+        }
+        failed_optional: list[str] = []
+        failed_holders: list[str] = []
         for peer in self._peer_table.get_active_peers(exclude_peer_id=self._transport.sender_id):
-            self._send_manifest_payload(payload, peer.address, peer.peer_id)
+            peer_id = self._canonical_peer_id(peer.peer_id)
+            try:
+                self._send_manifest_payload(
+                    payload,
+                    peer.address,
+                    peer.peer_id,
+                    wait_for_ack=peer_id in required_holders,
+                )
+            except (OSError, RuntimeError, ReplicaPlacementError):
+                if peer_id in required_holders:
+                    failed_holders.append(peer.peer_id)
+                else:
+                    failed_optional.append(peer.peer_id)
+        if failed_holders:
+            raise ReplicaPlacementError(
+                "Could not announce file metadata to replica peer(s): "
+                + ", ".join(failed_holders),
+                peer_ids=failed_holders,
+            )
+        return tuple(failed_optional)
 
     @staticmethod
     def _manifest_payload(manifest: FileManifest) -> dict[str, object]:
@@ -437,7 +492,12 @@ class ReplicaManager:
         )
 
     def _send_manifest_payload(
-        self, payload: dict[str, object], address: Address, peer_id: str
+        self,
+        payload: dict[str, object],
+        address: Address,
+        peer_id: str,
+        *,
+        wait_for_ack: bool = True,
     ) -> None:
         packet = Packet.from_json(
             MsgType.FILE_ANNOUNCE,
@@ -446,6 +506,8 @@ class ReplicaManager:
             obj=payload,
         )
         seq_num = self._transport.send_reliable(packet, address)
+        if not wait_for_ack:
+            return
         if not self._transport.wait_for_ack(seq_num, timeout=self._ack_timeout):
             raise ReplicaPlacementError(f"No reliable FILE_ANNOUNCE ACK from peer {peer_id}")
 

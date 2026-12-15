@@ -6,7 +6,12 @@ import struct
 import pytest
 
 from src.protocol.constants import CHUNK_SIZE
-from src.protocol.constants import HEADER_SIZE, MAX_UDP_PAYLOAD, MsgType
+from src.protocol.constants import (
+    HEADER_SIZE,
+    MAX_UDP_DATAGRAM_SIZE,
+    MAX_UDP_PAYLOAD,
+    MsgType,
+)
 from src.protocol.packet import Packet
 from src.membership.peer_table import PeerInfo, PeerTable
 from src.storage.chunker import ChunkData, FileChunker
@@ -150,6 +155,24 @@ def test_four_peer_cluster_has_two_replicas_without_full_file_peer(tmp_path):
         for peer_id in peer_ids
     }
     assert all(count < 40 for count in peer_chunk_counts.values())
+
+
+def test_chunk_store_packets_fit_a_lan_safe_udp_datagram():
+    peer_ids = ["PEER0001", "PEER0002", "PEER0003"]
+    _, transports, _, _, managers = make_routed_cluster(peer_ids)
+    contents = b"x" * CHUNK_SIZE
+    chunk = ChunkData(0, contents, hashlib.sha256(contents).hexdigest())
+    manifest = make_sized_manifest([contents])
+
+    managers[peer_ids[0]].replicate_file(manifest, [chunk])
+
+    chunk_packets = [
+        packet
+        for packet, _address in transports[peer_ids[0]].sent
+        if packet.msg_type == MsgType.CHUNK_STORE
+    ]
+    assert len(chunk_packets) > 1
+    assert all(len(packet.pack()) <= MAX_UDP_DATAGRAM_SIZE for packet in chunk_packets)
 
 
 def test_fifth_peer_join_gets_manifest_and_balanced_chunk_share(tmp_path):
@@ -379,7 +402,7 @@ def test_replica_manager_stripes_chunks_and_caps_dbp_datagrams():
     assert transport.sent[-1][0].msg_type == MsgType.FILE_ANNOUNCE
     chunk_packets = [packet for packet, _ in transport.sent if packet.msg_type == MsgType.CHUNK_STORE]
     assert chunk_packets
-    assert all(HEADER_SIZE + len(packet.payload) <= MAX_UDP_PAYLOAD for packet in chunk_packets)
+    assert all(len(packet.pack()) <= MAX_UDP_DATAGRAM_SIZE for packet in chunk_packets)
     assert all(len(packet.payload[:100]) == 100 for packet in chunk_packets)
 
 
@@ -436,7 +459,7 @@ def test_replica_manager_receiver_verifies_chunks_before_registering_holder():
     assert registry.get_chunk_holders(manifest.file_id, 0) == ("RECV0001",)
 
 
-def test_replica_manager_rejects_impossible_full_file_striping():
+def test_two_peer_mode_keeps_one_balanced_copy_per_chunk():
     peers = PeerTable()
     peers.upsert_peer("PEER0001", "127.0.0.1", 9001)
     transport = FakeReliableTransport()
@@ -445,8 +468,33 @@ def test_replica_manager_rejects_impossible_full_file_striping():
     with pytest.raises(ValueError, match="SHA-256"):
         manager.replicate_file(make_sized_manifest([b"original"]), [b"tampered"])
 
-    with pytest.raises(ReplicaPlacementError, match="peer count"):
-        manager.plan_placement(3)
+    placement = manager.plan_placement(8)
+    assert all(len(holders) == 1 for holders in placement.values())
+    assert set().union(*map(set, placement.values())) == {"LOCAL001", "PEER0001"}
+
+    no_remote_peers = ReplicaManager(
+        FakeReliableTransport("ALONE001"), PeerTable(), ManifestRegistry()
+    )
+    with pytest.raises(ReplicaPlacementError, match="at least two"):
+        no_remote_peers.plan_placement(3)
+
+
+def test_two_peer_share_registers_one_holder_for_each_chunk():
+    peer_ids = ["PEER0001", "PEER0002"]
+    _, _, _, registries, managers = make_routed_cluster(peer_ids)
+    chunks = [bytes([index + 1]) * CHUNK_SIZE for index in range(2)]
+    manifest = make_sized_manifest(chunks)
+
+    managers[peer_ids[0]].replicate_file(manifest, chunks)
+
+    source_registry = registries[peer_ids[0]]
+    for index in range(2):
+        holders = source_registry.get_chunk_holders(manifest.file_id, index)
+        assert len(holders) == 1
+        assert holders[0] in peer_ids
+    assert set(managers[peer_ids[0]].chunk_store) | set(managers[peer_ids[1]].chunk_store) == {
+        (manifest.file_id, index) for index in range(2)
+    }
 
 
 def test_replica_manager_syncs_manifests_and_balanced_chunks_on_peer_join():
@@ -473,7 +521,7 @@ def test_replica_manager_syncs_manifests_and_balanced_chunks_on_peer_join():
     sent_to_joiner = [entry for entry in transport.sent if entry[1] == joining_peer.address]
     assert sent_to_joiner[0][0].msg_type == MsgType.FILE_ANNOUNCE
     assert sent_to_joiner[-1][0].msg_type == MsgType.FILE_ANNOUNCE
-    assert sum(packet.msg_type == MsgType.CHUNK_STORE for packet, _ in sent_to_joiner) == 4
+    assert sum(packet.msg_type == MsgType.CHUNK_STORE for packet, _ in sent_to_joiner) > 4
     assert all(
         "NEWPEER1" in registry.get_chunk_holders(manifest.file_id, chunk_index)
         for chunk_index in (0, 1)

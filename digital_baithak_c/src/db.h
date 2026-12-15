@@ -106,7 +106,7 @@ typedef struct {
     size_t local_count, local_capacity;
     DbChunkAssembly assemblies[32];
     DbDownloadSlot *downloads;
-    volatile LONG download_active, rebalance_active;
+    volatile LONG download_active, rebalance_active, rebalance_requested, session_reset_pending;
     HANDLE rebalance_thread;
     CRITICAL_SECTION lock;
     CONDITION_VARIABLE changed;

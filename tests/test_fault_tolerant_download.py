@@ -12,7 +12,13 @@ from typing import Sequence
 
 import pytest
 
-from src.protocol.constants import CHUNK_SIZE, HEADER_SIZE, MAX_UDP_PAYLOAD, MsgType
+from src.protocol.constants import (
+    CHUNK_SIZE,
+    HEADER_SIZE,
+    MAX_UDP_DATAGRAM_SIZE,
+    MAX_UDP_PAYLOAD,
+    MsgType,
+)
 from src.protocol.packet import Packet
 from src.membership.peer_table import PeerTable
 from src.membership.discovery import PeerDiscovery
@@ -28,7 +34,7 @@ from src.transfer.downloader import (
 from src.transfer.fault_handler import DownloadFaultHandler
 
 _FRAGMENT_HEADER = struct.Struct("!32sI32sI16sHHII")
-_FRAGMENT_DATA_MAX = MAX_UDP_PAYLOAD - HEADER_SIZE - _FRAGMENT_HEADER.size
+_FRAGMENT_DATA_MAX = min(MAX_UDP_PAYLOAD, MAX_UDP_DATAGRAM_SIZE) - HEADER_SIZE - _FRAGMENT_HEADER.size
 
 
 @dataclass(frozen=True)
@@ -207,9 +213,9 @@ def test_downloads_fragmented_chunks_in_parallel_from_two_sources() -> None:
     assert {peer_id for peer_id, _ in transport.requests} == {
         source.peer_id for source in sources
     }
-    assert all(size <= MAX_UDP_PAYLOAD for size in transport.datagram_sizes)
-    assert sorted(transport.datagram_sizes, reverse=True)[0] == MAX_UDP_PAYLOAD
-    assert len(transport.datagram_sizes) == 3  # 2 fragments + 1 small chunk
+    assert all(size <= MAX_UDP_DATAGRAM_SIZE for size in transport.datagram_sizes)
+    assert sorted(transport.datagram_sizes, reverse=True)[0] == MAX_UDP_DATAGRAM_SIZE
+    assert len(transport.datagram_sizes) == 62  # 61 fragments + 1 small chunk
 
 
 def test_retries_hash_mismatched_chunk_from_another_replica() -> None:
@@ -353,20 +359,20 @@ def test_peer_departure_rereplicates_local_chunk_with_dbp_fragment_envelope() ->
     assert registry.get_chunk_holders(file_id, 0) == ("peer0001", "peer0003")
     assert handler.rereplicated_chunks == [(file_id, 0, "peer0003")]
     assert handler.rereplication_errors == []
-    assert len(transport.sent) == 2
+    assert len(transport.sent) == (CHUNK_SIZE + _FRAGMENT_DATA_MAX - 1) // _FRAGMENT_DATA_MAX
     transfer_ids = set()
     reassembled = bytearray()
     for packet, address in transport.sent:
         assert packet.msg_type == MsgType.CHUNK_STORE
         assert address == ("127.0.0.1", 9203)
-        assert HEADER_SIZE + len(packet.payload) <= MAX_UDP_PAYLOAD
+        assert len(packet.pack()) <= MAX_UDP_DATAGRAM_SIZE
         envelope = _FRAGMENT_HEADER.unpack(packet.payload[: _FRAGMENT_HEADER.size])
         assert envelope[0].hex() == file_id
         assert envelope[1] == 0
         assert envelope[2].hex() == file_id
         assert envelope[3] == CHUNK_SIZE
         transfer_ids.add(envelope[4])
-        assert envelope[6] == 2
+        assert envelope[6] == (CHUNK_SIZE + _FRAGMENT_DATA_MAX - 1) // _FRAGMENT_DATA_MAX
         assert envelope[7] == len(reassembled)
         fragment = packet.payload[_FRAGMENT_HEADER.size :]
         assert envelope[8] == len(fragment)
@@ -498,7 +504,7 @@ def test_four_real_udp_peers_fail_over_after_peer_crashes_mid_chunk() -> None:
         )
 
         fragment_header = struct.Struct("!32sI32sI16sHHII")
-        max_data = MAX_UDP_PAYLOAD - HEADER_SIZE - fragment_header.size
+        max_data = min(MAX_UDP_PAYLOAD, MAX_UDP_DATAGRAM_SIZE) - HEADER_SIZE - fragment_header.size
 
         def serve_chunk(peer_id: str, packet: Packet, address: tuple[str, int]) -> None:
             if packet.msg_type != MsgType.CHUNK_REQUEST:

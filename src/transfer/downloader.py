@@ -18,7 +18,13 @@ import time
 from typing import Callable, Protocol, Sequence
 import uuid
 
-from src.protocol.constants import CHUNK_SIZE, HEADER_SIZE, MAX_UDP_PAYLOAD, MsgType
+from src.protocol.constants import (
+    CHUNK_SIZE,
+    HEADER_SIZE,
+    MAX_UDP_DATAGRAM_SIZE,
+    MAX_UDP_PAYLOAD,
+    MsgType,
+)
 from src.protocol.packet import Packet
 from src.transfer.fault_handler import DownloadFaultHandler
 
@@ -27,7 +33,7 @@ ChunkDataHandler = Callable[[Packet, Address], None]
 
 _FRAGMENT_HEADER = struct.Struct("!32sI32sI16sHHII")
 _FRAGMENT_HEADER_SIZE = _FRAGMENT_HEADER.size
-_MAX_FRAGMENT_DATA = MAX_UDP_PAYLOAD - HEADER_SIZE - _FRAGMENT_HEADER_SIZE
+_MAX_FRAGMENT_DATA = min(MAX_UDP_PAYLOAD, MAX_UDP_DATAGRAM_SIZE) - HEADER_SIZE - _FRAGMENT_HEADER_SIZE
 
 
 class ChunkSource(Protocol):
@@ -481,8 +487,8 @@ class MultiSourceDownloader:
         fragment: bytes,
         datagram_size: int,
     ) -> None:
-        if datagram_size > MAX_UDP_PAYLOAD:
-            raise ValueError("CHUNK_DATA datagram exceeds MAX_UDP_PAYLOAD")
+        if datagram_size > min(MAX_UDP_PAYLOAD, MAX_UDP_DATAGRAM_SIZE):
+            raise ValueError("CHUNK_DATA datagram exceeds the configured safe UDP limit")
         if file_id != pending.file_id or chunk_index != pending.chunk_index:
             raise ValueError("CHUNK_DATA file or chunk identity does not match request")
         if chunk_digest != pending.chunk_digest or total_length != pending.chunk_length:
@@ -492,7 +498,7 @@ class MultiSourceDownloader:
         if fragment_length == 0 or fragment_length != len(fragment):
             raise ValueError("Fragment length does not match payload bytes")
         if fragment_length > _MAX_FRAGMENT_DATA:
-            raise ValueError("Fragment data exceeds MAX_UDP_PAYLOAD limit")
+            raise ValueError("Fragment data exceeds the configured safe UDP limit")
         if fragment_offset + fragment_length > total_length:
             raise ValueError("Fragment exceeds the complete chunk bounds")
 

@@ -317,6 +317,37 @@ static void local_remove(DbStorage *s, const char *id, uint32_t index) {
     snprintf(path, sizeof(path), "%s\\%s_%u.chunk", s->chunk_directory, id, index);
     DeleteFileA(path);
 }
+static void rollback_share(DbStorage *s, const char *id) {
+    size_t i;
+    EnterCriticalSection(&s->lock);
+    for (i = 0; i < s->file_count; i++)
+        if (s->files[i].used && !strcmp(s->files[i].manifest.id, id)) {
+            free(s->files[i].manifest.chunk_hashes);
+            memmove(&s->files[i], &s->files[i + 1],
+                    (s->file_count - i - 1) * sizeof(s->files[0]));
+            memset(&s->files[--s->file_count], 0, sizeof(s->files[0]));
+            break;
+        }
+    for (i = 0; i < s->local_count;) {
+        if (!strcmp(s->local[i].file_id, id)) {
+            char path[MAX_PATH];
+            snprintf(path, sizeof(path), "%s\\%s_%u.chunk", s->chunk_directory, id,
+                     s->local[i].index);
+            DeleteFileA(path);
+            free(s->local[i].data);
+            s->local[i] = s->local[--s->local_count];
+        } else {
+            ++i;
+        }
+    }
+    for (i = 0; i < 32; i++)
+        if (s->assemblies[i].used && !strcmp(s->assemblies[i].file_id, id)) {
+            free(s->assemblies[i].data);
+            free(s->assemblies[i].coverage);
+            memset(&s->assemblies[i], 0, sizeof(s->assemblies[i]));
+        }
+    LeaveCriticalSection(&s->lock);
+}
 static int send_manifest(DbStorage *s, const DbManifest *m, const struct sockaddr_in *to,
                          int wait) {
     char payload[DB_MAX_DATAGRAM - DB_HEADER_SIZE], quoted[600], *p = payload;
@@ -774,6 +805,8 @@ int db_storage_share(DbStorage *s, const char *path) {
     size_t count = 0, i, j, n, self = DB_PEER_CAP;
     uint8_t transfer[16];
     DbStoredFile *f;
+    int registered = 0;
+    memset(&m, 0, sizeof(m));
     n = db_peer_snapshot(s->peers, peers, DB_PEER_CAP, NULL);
     if (n < 2) {
         fprintf(stderr, "Share needs at least one other online peer.\n");
@@ -810,6 +843,7 @@ int db_storage_share(DbStorage *s, const char *path) {
     memcpy(f->manifest.chunk_hashes, m.chunk_hashes, (count ? count : 1) * 65);
     f->used = 1;
     s->file_count++;
+    registered = 1;
     LeaveCriticalSection(&s->lock);
     for (i = 0; i < n; i++)
         if (i != self && !send_manifest(s, &m, &peers[i].address, 1))
@@ -840,6 +874,10 @@ int db_storage_share(DbStorage *s, const char *path) {
     db_file_free(&m, chunks, count);
     return 1;
 fail:
+    if (registered)
+        rollback_share(s, m.id);
+    fprintf(stderr, "Sharing %s failed; partial local state was cleared. You can retry.\n",
+            path ? path : "file");
     free(holders);
     db_file_free(&m, chunks, count);
     return 0;
@@ -849,6 +887,7 @@ static void storage_rebalance_run(DbStorage *s) {
     DbManifest files[DB_FILE_CAP];
     size_t peer_count = db_peer_snapshot(s->peers, peers, DB_PEER_CAP, NULL), file_count, i, j,
            self = DB_PEER_CAP;
+    int abort_rebalance = 0;
     if (peer_count < 2)
         return;
     for (i = 0; i < peer_count; i++)
@@ -859,17 +898,18 @@ static void storage_rebalance_run(DbStorage *s) {
     if (self == DB_PEER_CAP)
         return;
     file_count = db_storage_files(s, files, DB_FILE_CAP);
-    for (i = 0; i < file_count; i++) {
+    for (i = 0; i < file_count && !abort_rebalance; i++) {
         size_t *holders = NULL;
         DbManifest *m = &files[i];
+        int file_peer_failed = 0;
         if (!build_placements(m->id, m->chunk_count, peers, peer_count, &holders)) {
             free(m->chunk_hashes);
             continue;
         }
-        for (j = 0; j < m->chunk_count; j++) {
+        for (j = 0; j < m->chunk_count && !file_peer_failed; j++) {
             DbChunk copy;
             int have = 0, assigned = (holders[j * 2] == self || holders[j * 2 + 1] == self),
-                safe_to_remove = 1;
+                safe_to_remove = 1, peer_failed = 0;
             uint8_t transfer[16];
             size_t h;
             memset(&copy, 0, sizeof(copy));
@@ -892,32 +932,102 @@ static void storage_rebalance_run(DbStorage *s) {
                 continue;
             for (h = 0; h < 2; h++) {
                 size_t target = holders[j * 2 + h];
+                DbPeer current;
                 if (target == DB_PEER_CAP || target == self)
                     continue;
+                /* The snapshot can go stale during a rebalance. Never wait through
+                   reliable retries for a peer already removed from membership. */
+                if (!db_peer_find(s->peers, peers[target].id, &current)) {
+                    safe_to_remove = 0;
+                    continue;
+                }
                 if (BCryptGenRandom(NULL, transfer, sizeof(transfer),
                                     BCRYPT_USE_SYSTEM_PREFERRED_RNG) < 0 ||
                     !send_chunk_fragments(s, m->id, (uint32_t)j, &copy, &peers[target].address,
-                                          DB_CHUNK_STORE, transfer, 1))
+                                          DB_CHUNK_STORE, transfer, 1)) {
                     safe_to_remove = 0;
+                    peer_failed = 1;
+                }
+                if (peer_failed)
+                    break;
             }
             free(copy.data);
             if (!assigned && safe_to_remove)
                 local_remove(s, m->id, (uint32_t)j);
+            if (peer_failed)
+                file_peer_failed = 1;
         }
         free(holders);
         free(m->chunk_hashes);
+        m->chunk_hashes = NULL;
+        if (file_peer_failed) {
+            abort_rebalance = 1;
+            break;
+        }
     }
+    for (; i < file_count; ++i)
+        if (files[i].chunk_hashes)
+            free(files[i].chunk_hashes);
+}
+static void storage_reset_session(DbStorage *s) {
+    size_t i;
+    EnterCriticalSection(&s->lock);
+    for (i = 0; i < s->file_count; ++i)
+        free(s->files[i].manifest.chunk_hashes);
+    memset(s->files, 0, sizeof(s->files));
+    s->file_count = 0;
+    for (i = 0; i < s->local_count; ++i) {
+        char path[MAX_PATH];
+        free(s->local[i].data);
+        snprintf(path, sizeof(path), "%s\\%s_%u.chunk", s->chunk_directory,
+                 s->local[i].file_id, s->local[i].index);
+        DeleteFileA(path);
+    }
+    free(s->local);
+    s->local = NULL;
+    s->local_count = s->local_capacity = 0;
+    for (i = 0; i < 32; ++i) {
+        free(s->assemblies[i].data);
+        free(s->assemblies[i].coverage);
+        memset(&s->assemblies[i], 0, sizeof(s->assemblies[i]));
+    }
+    if (s->downloads)
+        for (i = 0; i < DB_CHUNK_CAP; ++i) {
+            free(s->downloads[i].data);
+            free(s->downloads[i].coverage);
+            memset(&s->downloads[i], 0, sizeof(s->downloads[i]));
+        }
+    LeaveCriticalSection(&s->lock);
 }
 static DWORD WINAPI storage_rebalance_thread(void *context) {
     DbStorage *s = (DbStorage *)context;
-    Sleep(300);
-    storage_rebalance_run(s);
-    InterlockedExchange(&s->rebalance_active, 0);
+    DbPeer live[DB_PEER_CAP];
+    for (;;) {
+        Sleep(300);
+        if (db_peer_snapshot(s->peers, live, DB_PEER_CAP, NULL) <= 1)
+            InterlockedExchange(&s->session_reset_pending, 1);
+        if (!InterlockedCompareExchange(&s->session_reset_pending, 0, 0)) {
+            storage_rebalance_run(s);
+            if (db_peer_snapshot(s->peers, live, DB_PEER_CAP, NULL) <= 1)
+                InterlockedExchange(&s->session_reset_pending, 1);
+        }
+        if (InterlockedExchange(&s->session_reset_pending, 0))
+            storage_reset_session(s);
+        InterlockedExchange(&s->rebalance_active, 0);
+        if (!InterlockedExchange(&s->rebalance_requested, 0) ||
+            InterlockedCompareExchange(&s->rebalance_active, 1, 0) != 0)
+            break;
+    }
     return 0;
 }
 void db_storage_rebalance(DbStorage *s) {
-    if (!s || InterlockedCompareExchange(&s->rebalance_active, 1, 0) != 0)
+    if (!s)
         return;
+    if (InterlockedCompareExchange(&s->rebalance_active, 1, 0) != 0) {
+        InterlockedExchange(&s->rebalance_requested, 1);
+        return;
+    }
+    InterlockedExchange(&s->rebalance_requested, 0);
     if (s->rebalance_thread) {
         WaitForSingleObject(s->rebalance_thread, INFINITE);
         CloseHandle(s->rebalance_thread);

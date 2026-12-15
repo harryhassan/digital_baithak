@@ -136,13 +136,6 @@ class CommandProcessor:
             chunk_hashes=[chunk.sha256 for chunk in chunks],
         )
         assignments = self.replicas.replicate_file(manifest, chunks)
-        # ReplicaManager's initial announce is sent before its local registry
-        # has been populated with the final holder map. Re-announce the
-        # detached, populated snapshot so joining peers can download every
-        # chunk from the advertised replica set.
-        announced = self.registry.get_manifest(file_id)
-        if announced is not None:
-            self.replicas._broadcast_manifest(announced)
         self.output(f"Shared {path.name} as {file_id} ({len(assignments)} chunks).")
 
     def _show_files(self) -> None:

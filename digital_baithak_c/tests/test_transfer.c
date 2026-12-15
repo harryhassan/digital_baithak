@@ -33,7 +33,10 @@ static unsigned port_of(DbTransport *transport) {
 
 static void membership_changed(void *context, const char *id) {
     TestPeer *peer = (TestPeer *)context;
+    DbPeer live[DB_PEER_CAP];
     (void)id;
+    if (db_peer_snapshot(&peer->peers, live, DB_PEER_CAP, NULL) <= 1)
+        InterlockedExchange(&peer->storage.session_reset_pending, 1);
     db_storage_rebalance(&peer->storage);
 }
 
@@ -272,18 +275,19 @@ int main(void) {
     for (i = 0; i < TEST_PEERS; ++i)
         if (i != 1)
             db_membership_stop(&peers[i].membership);
-    for (i = 0; i < 100; ++i) {
-        int settled = 1;
-        for (j = 0; j < TEST_PEERS; ++j)
-            if (j != 1 && peers[j].peers.count > 1)
-                settled = 0;
-        if (settled)
-            break;
-        Sleep(20);
-    }
+    for (i = 0; i < TEST_PEERS; ++i)
+        if (i != 1) {
+            InterlockedExchange(&peers[i].storage.session_reset_pending, 1);
+            db_storage_rebalance(&peers[i].storage);
+        }
     for (i = 0; i < TEST_PEERS; ++i)
         if (i != 1)
             db_storage_wait(&peers[i].storage);
+    for (i = 0; i < TEST_PEERS; ++i)
+        if (i != 1) {
+            assert(peers[i].storage.file_count == 0);
+            assert(peers[i].storage.local_count == 0);
+        }
     for (i = 0; i < TEST_PEERS; ++i)
         if (i != 1)
             db_transport_close(&peers[i].transport);
