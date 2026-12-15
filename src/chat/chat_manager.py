@@ -2,17 +2,28 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import threading
+import time
 from typing import Any, Callable
 
 from src.chat.holdback_queue import SenderFIFOQueue
 from src.membership.peer_table import PeerTable
-from src.protocol.constants import MsgType
+from src.protocol.constants import ACK_TIMEOUT, MAX_RETRIES, MsgType
 from src.protocol.packet import Packet
 from src.protocol.reliable_udp import ReliableUDPSocket
 
 Message = dict[str, Any]
 MessageCallback = Callable[[Message], None]
+
+
+@dataclass(frozen=True)
+class ChatDeliveryReport:
+    """Transport acknowledgment results for one group message."""
+
+    chat_seq: int
+    sent_peer_ids: tuple[str, ...]
+    failed_peer_ids: tuple[str, ...]
 
 
 class ChatManager:
@@ -82,6 +93,79 @@ class ChatManager:
             )
 
         return chat_seq
+
+    def send_message_with_delivery(self, text: str) -> ChatDeliveryReport:
+        """Send one group message and wait for each active peer's transport ACK."""
+        if not isinstance(text, str):
+            raise TypeError("chat message text must be a string")
+        with self._lock:
+            chat_seq = self._next_chat_seq
+            self._next_chat_seq += 1
+        peers = self.peer_table.get_active_peers(exclude_peer_id=self.local_peer_id)
+        if not peers:
+            raise RuntimeError("No active peers are online; the message was not sent")
+
+        pending: list[tuple[str, int]] = []
+        failed: list[str] = []
+        for peer in peers:
+            packet = Packet.from_json(
+                MsgType.CHAT_MSG,
+                0,
+                self.local_peer_id,
+                {"chat_seq": chat_seq, "message": text},
+            )
+            try:
+                seq_num = self.reliable_socket.send_reliable(packet, peer.address)
+                pending.append((peer.peer_id, seq_num))
+            except (OSError, RuntimeError, ValueError):
+                failed.append(peer.peer_id)
+
+        delivered: list[str] = []
+        deadline = time.monotonic() + ACK_TIMEOUT * (MAX_RETRIES + 1) + 0.25
+        for peer_id, seq_num in pending:
+            try:
+                acknowledged = self.reliable_socket.wait_for_ack(
+                    seq_num,
+                    timeout=max(0.0, deadline - time.monotonic()),
+                )
+            except (OSError, RuntimeError, ValueError):
+                acknowledged = False
+            (delivered if acknowledged else failed).append(peer_id)
+        return ChatDeliveryReport(chat_seq, tuple(delivered), tuple(failed))
+
+    def send_private_message_with_delivery(
+        self, peer_id: str, text: str
+    ) -> ChatDeliveryReport:
+        """Send one private message and wait for the destination's transport ACK."""
+        target = next(
+            (
+                peer
+                for peer in self.peer_table.get_active_peers(
+                    exclude_peer_id=self.local_peer_id
+                )
+                if peer.peer_id == peer_id
+            ),
+            None,
+        )
+        if target is None:
+            raise RuntimeError(f"Peer {peer_id} is no longer online; the message was not sent")
+        packet = Packet.from_json(
+            MsgType.PRIVATE_MSG,
+            0,
+            self.local_peer_id,
+            {"to_peer_id": peer_id, "text": text},
+        )
+        try:
+            seq_num = self.reliable_socket.send_reliable(packet, target.address)
+            acknowledged = self.reliable_socket.wait_for_ack(
+                seq_num,
+                timeout=ACK_TIMEOUT * (MAX_RETRIES + 1) + 0.25,
+            )
+        except (OSError, RuntimeError, ValueError):
+            acknowledged = False
+        sent = (peer_id,) if acknowledged else ()
+        failed = () if acknowledged else (peer_id,)
+        return ChatDeliveryReport(0, sent, failed)
 
     def broadcast_message(self, text: str) -> int:
         """Alias for :meth:`send_message` used by CLI-facing callers."""

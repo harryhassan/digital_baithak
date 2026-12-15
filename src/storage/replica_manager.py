@@ -132,13 +132,6 @@ class ReplicaManager:
         # degraded mode lets peers share and download while both are online;
         # normal two-copy fault tolerance resumes automatically at 3+ peers.
         target_replicas = min(self._replication_factor, len(ordered_ids) - 1)
-        if total_chunks > 1:
-            max_chunks_per_peer = total_chunks - 1
-            if total_chunks * target_replicas > len(ordered_ids) * max_chunks_per_peer:
-                raise ReplicaPlacementError(
-                    "Active peer count cannot meet the replica target while keeping each peer "
-                    "from holding every chunk"
-                )
         loads = {peer_id: 0 for peer_id in ordered_ids}
         peer_ranks = {peer_id: rank for rank, peer_id in enumerate(ordered_ids)}
         assignments: dict[int, tuple[str, ...]] = {}
@@ -150,11 +143,7 @@ class ReplicaManager:
                     (peer_ranks[peer_id] - chunk_index) % len(ordered_ids),
                 ),
             )
-            selected = [
-                peer_id
-                for peer_id in candidates
-                if total_chunks <= 1 or loads[peer_id] < total_chunks - 1
-            ][:target_replicas]
+            selected = candidates[:target_replicas]
             if len(selected) < target_replicas:
                 raise ReplicaPlacementError("Unable to find a valid replica placement")
             assignments[chunk_index] = tuple(selected)
@@ -166,9 +155,14 @@ class ReplicaManager:
         self,
         manifest: FileManifest,
         chunks: Sequence[bytes | ChunkData],
+        *,
+        progress_callback: Callable[[int, int, str], None] | None = None,
     ) -> dict[int, tuple[str, ...]]:
-        """Store and replicate all chunks, then reliably announce the manifest."""
+        """Store chunks, report byte progress, and announce the completed manifest."""
         normalized = self._validate_file_chunks(manifest, chunks)
+        # Preserve any earlier successful sharing of the same content. A failed
+        # retry should only remove state created by this invocation.
+        preexisting = self._registry.get_manifest(manifest.file_id) is not None
         assignments = self.plan_placement(len(normalized))
         self._registry.register_manifest(manifest)
         local_id = self._canonical_peer_id(self._transport.sender_id)
@@ -177,6 +171,9 @@ class ReplicaManager:
             for peer in self._peer_table.get_active_peers(exclude_peer_id=self._transport.sender_id)
         }
 
+        completed_bytes = 0
+        if progress_callback is not None:
+            progress_callback(0, manifest.file_size, "uploading")
         for chunk_index, data in enumerate(normalized):
             for peer_id in assignments[chunk_index]:
                 if peer_id == local_id:
@@ -184,9 +181,37 @@ class ReplicaManager:
                 else:
                     peer = peers_by_id.get(peer_id)
                     if peer is None:
-                        raise ReplicaPlacementError(f"Peer {peer_id} is no longer active")
-                    self._send_chunk(manifest, chunk_index, data, peer_id, peer.address)
+                        failed_peer_id = peer_id
+                    else:
+                        try:
+                            self._send_chunk(manifest, chunk_index, data, peer_id, peer.address)
+                        except (OSError, RuntimeError, ReplicaPlacementError):
+                            failed_peer_id = peer.peer_id
+                        else:
+                            failed_peer_id = None
+                    if failed_peer_id is not None:
+                        self._peer_table.remove_peer(failed_peer_id)
+                        self._registry.remove_peer_from_all(failed_peer_id)
+                        for previous_index in range(len(normalized)):
+                            self.chunk_store.pop((manifest.file_id, previous_index), None)
+                        if not preexisting:
+                            self._registry.remove_manifest(manifest.file_id)
+                        if progress_callback is not None:
+                            progress_callback(0, manifest.file_size, "retrying")
+                        try:
+                            return self.replicate_file(
+                                manifest,
+                                normalized,
+                                progress_callback=progress_callback,
+                            )
+                        except Exception:
+                            if not preexisting:
+                                self._registry.remove_manifest(manifest.file_id)
+                            raise
                 self._registry.add_chunk_holder(manifest.file_id, chunk_index, peer_id)
+            completed_bytes += len(data)
+            if progress_callback is not None:
+                progress_callback(completed_bytes, manifest.file_size, "uploading")
 
         required_replicas = len(next(iter(assignments.values()), ()))
         under_replicated = any(
@@ -195,6 +220,10 @@ class ReplicaManager:
             for chunk_index in range(manifest.total_chunks)
         )
         if under_replicated:
+            for chunk_index in range(len(normalized)):
+                self.chunk_store.pop((manifest.file_id, chunk_index), None)
+            if not preexisting:
+                self._registry.remove_manifest(manifest.file_id)
             raise ReplicaPlacementError("Manifest still has chunks below the replica target")
         announced = self._registry.get_manifest(manifest.file_id)
         try:
@@ -212,7 +241,22 @@ class ReplicaManager:
                 self._registry.remove_peer_from_all(peer_id)
             for chunk_index in range(len(normalized)):
                 self.chunk_store.pop((manifest.file_id, chunk_index), None)
-            return self.replicate_file(manifest, normalized)
+            if not preexisting:
+                self._registry.remove_manifest(manifest.file_id)
+            if progress_callback is not None:
+                progress_callback(0, manifest.file_size, "retrying")
+            try:
+                return self.replicate_file(
+                    manifest,
+                    normalized,
+                    progress_callback=progress_callback,
+                )
+            except Exception:
+                if not preexisting:
+                    self._registry.remove_manifest(manifest.file_id)
+                raise
+        if progress_callback is not None:
+            progress_callback(manifest.file_size, manifest.file_size, "completed")
         return assignments
 
     def get_chunk(self, file_id: str, chunk_index: int) -> bytes | None:

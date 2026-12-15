@@ -26,6 +26,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QProgressBar,
     QSpinBox,
     QSplitter,
     QTextBrowser,
@@ -44,6 +45,8 @@ class GuiSignals(QObject):
     activity = Signal(str)
     message = Signal(object)
     task_finished = Signal(str, bool, str)
+    upload_progress = Signal(str, str, int, int, str)
+    remote_transfer = Signal(object)
 
 
 class GuiOutput:
@@ -160,6 +163,8 @@ class DigitalBaithakWindow(QMainWindow):
         self._signals.activity.connect(self._show_activity)
         self._signals.message.connect(self._receive_message)
         self._signals.task_finished.connect(self._task_finished)
+        self._signals.upload_progress.connect(self._update_upload_progress)
+        self._signals.remote_transfer.connect(self._update_remote_transfer)
         self._thread_pool = QThreadPool.globalInstance()
         self._timeline: dict[str, list[tuple[str, str, str, bool]]] = {"group": []}
         self._active_route = "group"
@@ -176,6 +181,10 @@ class DigitalBaithakWindow(QMainWindow):
             output=GuiOutput(self._signals),
         )
         self.peer.chat.on_message_delivered = self._signals.message.emit
+        self.peer.on_transfer_status = self._signals.remote_transfer.emit
+        self.peer.commands.on_share_progress = self._on_share_progress
+        self._remote_uploads: dict[tuple[str, str], dict[str, object]] = {}
+        self._remote_transfer_notice = ""
 
         self._build_ui()
         self._refresh_timer = QTimer(self)
@@ -270,6 +279,10 @@ class DigitalBaithakWindow(QMainWindow):
         self.download_button = QPushButton("Download selected")
         self.download_button.clicked.connect(self._download_selected)
         file_layout.addWidget(self.download_button)
+        self.remote_activity_label = QLabel("No peers are uploading.")
+        self.remote_activity_label.setObjectName("muted")
+        self.remote_activity_label.setWordWrap(True)
+        file_layout.addWidget(self.remote_activity_label)
         file_panel.setMinimumWidth(220)
 
         split.addWidget(peer_panel)
@@ -281,6 +294,14 @@ class DigitalBaithakWindow(QMainWindow):
         self.status_label = QLabel("Starting peer services…")
         self.status_label.setObjectName("muted")
         outer.addWidget(self.status_label)
+        self.upload_label = QLabel()
+        self.upload_label.setObjectName("muted")
+        self.upload_progress = QProgressBar()
+        self.upload_progress.setTextVisible(True)
+        self.upload_progress.hide()
+        outer.addWidget(self.upload_label)
+        outer.addWidget(self.upload_progress)
+        self.upload_label.hide()
         self.setCentralWidget(root)
         self._add_peer_item("The Group", "group")
 
@@ -304,6 +325,11 @@ class DigitalBaithakWindow(QMainWindow):
         if label in {"Sharing files", "Downloading file"}:
             self._task_busy = False
             self._set_file_controls_enabled(True)
+        if label in {"Sending group message", "Sending private message"}:
+            self.status_label.setText(detail or ("Message sent." if succeeded else "Message not sent."))
+            if not succeeded:
+                QMessageBox.warning(self, "Digital Baithak", f"Message not sent.\n\n{detail}")
+            return
         if succeeded:
             self.status_label.setText(detail or f"{label} completed.")
         else:
@@ -400,16 +426,149 @@ class DigitalBaithakWindow(QMainWindow):
         text = self.message_input.text().strip()
         if not text:
             return
+        if self._active_route == "group":
+            peers = self.peer.peer_table.get_active_peers(
+                exclude_peer_id=self.peer.transport.sender_id
+            )
+            if not peers:
+                self.status_label.setText("No peers online; the message was not sent.")
+                return
+            self._append_message(self._active_route, "You", text, True)
+            self.message_input.clear()
+            self._launch_task(
+                "Sending group message",
+                lambda: self._describe_chat_delivery(
+                    self.peer.chat.send_message_with_delivery(text)
+                ),
+            )
+            return
         try:
-            if self._active_route == "group":
-                self.peer.chat.send_message(text)
-            else:
-                self.peer.chat.send_private_message(self._active_route, text)
+            recipient = self._active_route
+            if not any(
+                peer.peer_id == recipient
+                for peer in self.peer.peer_table.get_active_peers(
+                    exclude_peer_id=self.peer.transport.sender_id
+                )
+            ):
+                self.status_label.setText("That peer is offline; the message was not sent.")
+                return
         except (OSError, RuntimeError, ValueError) as exc:
             self.status_label.setText(f"Message not sent: {exc}")
             return
         self._append_message(self._active_route, "You", text, True)
         self.message_input.clear()
+        self._launch_task(
+            "Sending private message",
+            lambda: self._describe_chat_delivery(
+                self.peer.chat.send_private_message_with_delivery(recipient, text)
+            ),
+        )
+
+    @staticmethod
+    def _describe_chat_delivery(report) -> str:
+        sent = len(report.sent_peer_ids)
+        total = sent + len(report.failed_peer_ids)
+        if not report.failed_peer_ids:
+            return f"Message delivered to {sent} peer{'s' if sent != 1 else ''}."
+        return (
+            f"Message delivered to {sent}/{total} peers; no acknowledgment from "
+            + ", ".join(report.failed_peer_ids)
+            + "."
+        )
+
+    def _on_share_progress(
+        self,
+        transfer_id: str,
+        filename: str,
+        completed_bytes: int,
+        total_bytes: int,
+        state: str,
+    ) -> None:
+        self._signals.upload_progress.emit(
+            transfer_id, filename, completed_bytes, total_bytes, state
+        )
+        self.peer.broadcast_transfer_status(
+            transfer_id,
+            filename,
+            completed_bytes,
+            total_bytes,
+            state,
+        )
+
+    def _update_upload_progress(
+        self,
+        _transfer_id: str,
+        filename: str,
+        completed_bytes: int,
+        total_bytes: int,
+        state: str,
+    ) -> None:
+        if state in {"uploading", "retrying"}:
+            self.upload_label.setText(
+                f"{'Retrying' if state == 'retrying' else 'Uploading'} {filename}"
+            )
+            self.upload_progress.setRange(0, max(1, total_bytes))
+            self.upload_progress.setValue(min(completed_bytes, total_bytes))
+            self.upload_progress.setFormat("%p%  ·  %v / %m bytes")
+            self.upload_label.show()
+            self.upload_progress.show()
+            return
+        self.upload_label.setText(
+            f"{'Shared' if state == 'completed' else 'Upload stopped'}: {filename}"
+        )
+        self.upload_progress.setRange(0, max(1, total_bytes))
+        self.upload_progress.setValue(total_bytes if state == "completed" else completed_bytes)
+        self.upload_label.show()
+        self.upload_progress.show()
+        QTimer.singleShot(6000, self._hide_upload_progress)
+
+    def _hide_upload_progress(self) -> None:
+        if not self._task_busy:
+            self.upload_label.hide()
+            self.upload_progress.hide()
+
+    def _update_remote_transfer(self, transfer: Message) -> None:
+        sender_id = str(transfer.get("sender_id", "peer"))
+        transfer_id = str(transfer.get("transfer_id", ""))
+        key = (sender_id, transfer_id)
+        state = str(transfer.get("state", ""))
+        if state in {"completed", "failed"}:
+            self._remote_uploads.pop(key, None)
+            peer = self.peer.peer_table.get_peer(sender_id)
+            name = peer.display_name if peer is not None else sender_id
+            verb = "finished sharing" if state == "completed" else "could not finish sharing"
+            self._remote_transfer_notice = f"{name} {verb} {transfer.get('filename', 'a file')}."
+            QTimer.singleShot(6000, self._clear_remote_transfer_notice)
+        else:
+            self._remote_transfer_notice = ""
+            self._remote_uploads[key] = transfer
+        lines = []
+        for (peer_id, _transfer_id), active in self._remote_uploads.items():
+            total = int(active.get("total_bytes", 0))
+            completed = int(active.get("completed_bytes", 0))
+            percent = int(completed * 100 / total) if total else 0
+            peer = self.peer.peer_table.get_peer(peer_id)
+            name = peer.display_name if peer is not None else peer_id
+            lines.append(
+                f"{name} is uploading {active.get('filename', 'a file')} ({percent}%)."
+            )
+        if self._remote_transfer_notice:
+            lines.append(self._remote_transfer_notice)
+        self.remote_activity_label.setText("\n".join(lines) if lines else "No peers are uploading.")
+
+    def _clear_remote_transfer_notice(self) -> None:
+        self._remote_transfer_notice = ""
+        lines = []
+        for (peer_id, _transfer_id), active in self._remote_uploads.items():
+            total = int(active.get("total_bytes", 0))
+            completed = int(active.get("completed_bytes", 0))
+            percent = int(completed * 100 / total) if total else 0
+            peer = self.peer.peer_table.get_peer(peer_id)
+            name = peer.display_name if peer is not None else peer_id
+            lines.append(
+                f"{name} is uploading {active.get('filename', 'a file')} ({percent}%)."
+            )
+        self.remote_activity_label.setText("\n".join(lines) if lines else "No peers are uploading.")
 
     def _choose_share_files(self) -> None:
         paths, _ = QFileDialog.getOpenFileNames(self, "Choose files to share")

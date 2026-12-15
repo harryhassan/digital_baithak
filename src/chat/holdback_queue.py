@@ -42,9 +42,13 @@ class SenderFIFOQueue:
             raise ValueError("msg_seq must be non-negative")
 
         with self._lock:
-            expected = self.next_expected_seq.setdefault(
-                sender_id, self._start_sequence
-            )
+            # A peer may join after the sender has already used sequence 1.
+            # Start that sender's stream at its first observed message so a
+            # newcomer does not hold every later chat message forever waiting
+            # for history it could never have received.
+            if sender_id not in self.next_expected_seq:
+                self.next_expected_seq[sender_id] = msg_seq
+            expected = self.next_expected_seq[sender_id]
             sender_buffer = self.holdback_buffer.setdefault(sender_id, {})
 
             if msg_seq < expected or msg_seq in sender_buffer:
