@@ -8,6 +8,9 @@ HEADER_FORMAT: str = "!BBHII8s"
 HEADER_SIZE: int = 20
 
 MAX_UDP_PAYLOAD: int = 60000
+# Keep chunk fragments below common LAN MTUs so a lost IP fragment does not
+# discard an entire 60 KB UDP datagram. This value includes the DBP header.
+MAX_UDP_DATAGRAM_SIZE: int = 1200
 CHUNK_SIZE: int = 65536  # 64 KB
 REPLICATION_FACTOR: int = 2
 

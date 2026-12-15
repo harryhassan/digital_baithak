@@ -60,6 +60,8 @@ class ChatManager:
             self._next_chat_seq += 1
 
         peers = self.peer_table.get_active_peers(exclude_peer_id=self.local_peer_id)
+        sent = 0
+        failed: list[str] = []
         for peer in peers:
             packet = Packet.from_json(
                 msg_type=MsgType.CHAT_MSG,
@@ -67,7 +69,17 @@ class ChatManager:
                 sender_id=self.local_peer_id,
                 obj={"chat_seq": chat_seq, "message": text},
             )
-            self.reliable_socket.send_reliable(packet, peer.address)
+            try:
+                self.reliable_socket.send_reliable(packet, peer.address)
+                sent += 1
+            except (OSError, RuntimeError):
+                failed.append(peer.peer_id)
+
+        if peers and not sent:
+            raise RuntimeError(
+                "Could not send the group message to any active peer"
+                + (f" ({', '.join(failed)})" if failed else "")
+            )
 
         return chat_seq
 

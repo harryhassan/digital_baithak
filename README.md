@@ -144,10 +144,13 @@ python -m src.cli.app --port 9003 --name Peer3 --shared-dir .\shared\peer3
 python -m src.cli.app --port 9004 --name Peer4 --shared-dir .\shared\peer4
 ```
 
-Wait for membership to settle, then check `/peers`. Keep at least three Python
-peers online for two replicas per chunk while keeping the complete file off
-every single peer. On each participant, share two different files of at least
-2 MiB with `/share "C:\\path\\to\\file.bin"`. Use `/files` to see announced
+Wait for membership to settle, then check `/peers`. Sharing works with two or
+more Python peers. With exactly two peers, chunks have one balanced copy each,
+so the file can be downloaded while both peers are online but has no extra
+copy for recovery. Keep at least three peers online for two replicas per chunk
+while keeping the complete file off every single peer. On each participant,
+share two different files of at least 2 MiB with
+`/share "C:\\path\\to\\file.bin"`. Use `/files` to see announced
 files and `/download <file_id> "C:\\path\\to\\received.bin"` on another peer.
 For computers on a physical LAN, open inbound UDP for the chosen ports in
 Windows Firewall and allow outbound UDP; all machines must be on a LAN that
@@ -164,9 +167,10 @@ python -m pip install -r requirements-gui.txt
 python -m src.gui.app --port 9001 --name Peer1 --shared-dir .\shared\peer1
 ```
 
-Start additional copies in separate terminals with ports `9002`, `9003`, and
-`9004` and different names/shared directories. The GUI supports group and
-direct chat, peer status, file sharing, and downloads. It uses the Python
+Start another copy in a separate terminal with port `9002` and a different
+name/shared directory. The GUI supports group and direct chat, peer status,
+file sharing, and downloads. With two peers it uses one balanced chunk copy;
+with three or more peers it places two copies for recovery. It uses the Python
 20-byte DBP header, so it communicates with Python peers but not the C app,
 which has a separate 8-byte protocol. PySide6 must be installed into the same
 Python environment used to launch the GUI.

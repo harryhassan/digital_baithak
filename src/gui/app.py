@@ -339,7 +339,8 @@ class DigitalBaithakWindow(QMainWindow):
             self.file_list.clear()
             for manifest in manifests:
                 item = QListWidgetItem(
-                    f"{manifest['filename']}\n{manifest['file_size']:,} bytes"
+                    f"{manifest['filename']}\n"
+                    f"{manifest.get('file_size', manifest.get('size', 0)):,} bytes"
                 )
                 item.setData(Qt.ItemDataRole.UserRole, manifest["file_id"])
                 item.setToolTip(manifest["file_id"])
@@ -369,17 +370,18 @@ class DigitalBaithakWindow(QMainWindow):
         self._render_timeline()
 
     def _render_timeline(self) -> None:
-        self.chat_view.clear()
+        rendered: list[str] = []
         for sender, text, stamp, own in self._timeline.get(self._active_route, []):
             color = "#75d7c3" if own else "#8eb7ef"
             escaped_sender = html.escape(sender)
             escaped_text = html.escape(text).replace("\n", "<br>")
             escaped_stamp = html.escape(stamp)
-            self.chat_view.appendHtml(
+            rendered.append(
                 f'<div style="margin:8px 2px"><span style="color:{color};font-weight:700">'
                 f"{escaped_sender}</span> <span style=\"color:#82949f;font-size:10pt\">"
                 f"{escaped_stamp}</span><br><span style=\"color:#e8f0f2\">{escaped_text}</span></div>"
             )
+        self.chat_view.setHtml("<br>".join(rendered))
         self.chat_view.moveCursor(QTextCursor.MoveOperation.End)
 
     def _receive_message(self, message: Message) -> None:
@@ -398,10 +400,14 @@ class DigitalBaithakWindow(QMainWindow):
         text = self.message_input.text().strip()
         if not text:
             return
-        if self._active_route == "group":
-            self.peer.chat.send_message(text)
-        else:
-            self.peer.chat.send_private_message(self._active_route, text)
+        try:
+            if self._active_route == "group":
+                self.peer.chat.send_message(text)
+            else:
+                self.peer.chat.send_private_message(self._active_route, text)
+        except (OSError, RuntimeError, ValueError) as exc:
+            self.status_label.setText(f"Message not sent: {exc}")
+            return
         self._append_message(self._active_route, "You", text, True)
         self.message_input.clear()
 

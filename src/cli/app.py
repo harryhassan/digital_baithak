@@ -13,8 +13,8 @@ from typing import Iterable, TextIO
 from src.chat.chat_manager import ChatManager, Message
 from src.membership.discovery import PeerDiscovery
 from src.membership.heartbeat import HeartbeatMonitor
-from src.membership.peer_table import PeerTable
-from src.protocol.constants import HEADER_SIZE, MAX_UDP_PAYLOAD, MsgType
+from src.membership.peer_table import PeerInfo, PeerTable
+from src.protocol.constants import HEADER_SIZE, MAX_UDP_DATAGRAM_SIZE, MAX_UDP_PAYLOAD, MsgType
 from src.protocol.packet import Packet
 from src.protocol.reliable_udp import Address, ReliableUDPSocket
 from src.storage.chunker import FileChunker
@@ -27,7 +27,7 @@ from .commands import CommandProcessor
 
 
 _FRAGMENT_HEADER = struct.Struct("!32sI32sI16sHHII")
-_MAX_FRAGMENT_DATA = MAX_UDP_PAYLOAD - HEADER_SIZE - _FRAGMENT_HEADER.size
+_MAX_FRAGMENT_DATA = min(MAX_UDP_PAYLOAD, MAX_UDP_DATAGRAM_SIZE) - HEADER_SIZE - _FRAGMENT_HEADER.size
 
 
 class _DownloaderChunker:
@@ -41,10 +41,17 @@ class _DownloaderChunker:
 class _PeerAwareManifestRegistry:
     """Adapt manifest holder IDs to downloader peer endpoint records."""
 
-    def __init__(self, registry: ManifestRegistry, peer_table: PeerTable, local_peer_id: str) -> None:
+    def __init__(
+        self,
+        registry: ManifestRegistry,
+        peer_table: PeerTable,
+        local_peer_id: str,
+        local_port: int,
+    ) -> None:
         self._registry = registry
         self._peer_table = peer_table
         self._local_peer_id = local_peer_id
+        self._local_peer = PeerInfo(local_peer_id, "127.0.0.1", local_port, "this device")
 
     def get_manifest(self, file_id: str):
         return self._registry.get_manifest(file_id)
@@ -60,6 +67,7 @@ class _PeerAwareManifestRegistry:
         for peer_id in self._registry.get_chunk_holders(file_id, chunk_index):
             normalized_id = peer_id.rstrip("\x00").upper()
             if normalized_id == local_id:
+                holders.append(self._local_peer)
                 continue
 
             peer = active_peers.get(normalized_id)
@@ -103,7 +111,7 @@ class PeerCLI:
         self.peer_table = PeerTable()
         self.registry = ManifestRegistry()
         self.download_registry = _PeerAwareManifestRegistry(
-            self.registry, self.peer_table, self.transport.sender_id
+            self.registry, self.peer_table, self.transport.sender_id, self.transport.port
         )
         self.chunker = FileChunker()
         self.heartbeat = HeartbeatMonitor(

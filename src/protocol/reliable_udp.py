@@ -345,7 +345,12 @@ class ReliableUDPSocket:
                 global_failures = list(self._failure_handlers) if failed else []
 
             for payload, addr in to_resend:
-                self._raw_send(payload, addr)
+                try:
+                    self._raw_send(payload, addr)
+                except OSError:
+                    # Keep the ARQ worker alive when a peer disappears or a
+                    # route becomes invalid; its pending packet will time out.
+                    continue
 
             for seq_num, addr, cb in failed:
                 if cb is not None:

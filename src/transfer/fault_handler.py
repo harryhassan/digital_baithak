@@ -17,6 +17,7 @@ import uuid
 from src.protocol.constants import (
     CHUNK_SIZE,
     HEADER_SIZE,
+    MAX_UDP_DATAGRAM_SIZE,
     MAX_UDP_PAYLOAD,
     REPLICATION_FACTOR,
     MsgType,
@@ -26,7 +27,7 @@ from src.protocol.packet import Packet
 Address = tuple[str, int]
 _CHUNK_FRAGMENT = struct.Struct("!32sI32sI16sHHII")
 _CHUNK_FRAGMENT_SIZE = _CHUNK_FRAGMENT.size
-_MAX_FRAGMENT_DATA = MAX_UDP_PAYLOAD - HEADER_SIZE - _CHUNK_FRAGMENT_SIZE
+_MAX_FRAGMENT_DATA = min(MAX_UDP_PAYLOAD, MAX_UDP_DATAGRAM_SIZE) - HEADER_SIZE - _CHUNK_FRAGMENT_SIZE
 
 
 class ReplicaPeer(Protocol):
@@ -399,8 +400,10 @@ class DownloadFaultHandler:
                 sender_id=self._transport.sender_id,
                 payload=envelope + fragment,
             )
-            if HEADER_SIZE + len(packet.payload) > MAX_UDP_PAYLOAD:
-                raise ValueError("CHUNK_STORE fragment exceeds MAX_UDP_PAYLOAD")
+            if HEADER_SIZE + len(packet.payload) > min(
+                MAX_UDP_PAYLOAD, MAX_UDP_DATAGRAM_SIZE
+            ):
+                raise ValueError("CHUNK_STORE fragment exceeds the configured safe UDP limit")
             seq_num = self._transport.send_reliable(packet, peer.address)
             if not self._transport.wait_for_ack(seq_num, timeout=self._ack_timeout):
                 raise TimeoutError(f"no CHUNK_STORE ACK from {peer.peer_id}")
