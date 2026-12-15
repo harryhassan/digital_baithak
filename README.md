@@ -129,6 +129,40 @@ Run the Python tests:
 python -m pytest -v
 ```
 
+### Run four Python peers on one laptop
+
+Open four PowerShell windows in the repository root. Use a different UDP port
+and shared directory for each process:
+
+```powershell
+python -m src.cli.app --port 9001 --name Peer1 --shared-dir .\shared\peer1
+python -m src.cli.app --port 9002 --name Peer2 --shared-dir .\shared\peer2
+python -m src.cli.app --port 9003 --name Peer3 --shared-dir .\shared\peer3
+python -m src.cli.app --port 9004 --name Peer4 --shared-dir .\shared\peer4
+```
+
+Wait for membership to settle, then check `/peers`. Keep at least three Python
+peers online for two replicas per chunk while keeping the complete file off
+every single peer. On each participant, share two different files of at least
+2 MiB with `/share "C:\\path\\to\\file.bin"`. Use `/files` to see announced
+files and `/download <file_id> "C:\\path\\to\\received.bin"` on another peer.
+For computers on a physical LAN, open inbound UDP for the chosen ports in
+Windows Firewall and allow outbound UDP; all machines must be on a LAN that
+permits peer-to-peer traffic. This project has no relay or NAT traversal.
+
+### Build a Python GUI
+
+There is no Python GUI in the repository today. To make one while keeping
+Python peers compatible with each other, build a UI on the existing Python
+protocol and peer modules rather than porting the C wire protocol. PySide6 is a
+good choice for a modern Windows desktop interface; Tkinter is a smaller
+standard-library option. Keep sockets, discovery, chat, storage, and download
+logic in the existing backend. Let worker threads run network operations and
+send updates to the GUI through Qt signals (or Tkinter's `after` queue), since
+the UI toolkit must only be updated on its main thread. A future GUI written
+this way will still use the Python 20-byte DBP header and will not join C
+sessions, which use a different 8-byte protocol.
+
 Browse the [Python source](src/), [protocol specification](docs/cn_report/PROTOCOL_SPEC.md), [architecture](docs/se/ARCHITECTURE_4PLUS1.md), and [requirements](docs/se/SRS.md).
 
 ## 🧭 More project material

@@ -420,7 +420,7 @@ static DWORD WINAPI job_thread(void *arg) {
         if (result) {
             snprintf(result, 384,
                      j->share ? (ok ? "File shared. Others can download it from Files."
-                                    : "Sharing failed. Check online peers, network, and file size.")
+                                    : "Sharing failed. Partial local data was cleared; check online peers and retry.")
                               : (ok ? "Downloaded to: %s"
                                     : "Download failed. Check file ID and online replicas."),
                      j->path);

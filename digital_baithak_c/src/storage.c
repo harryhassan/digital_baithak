@@ -317,6 +317,37 @@ static void local_remove(DbStorage *s, const char *id, uint32_t index) {
     snprintf(path, sizeof(path), "%s\\%s_%u.chunk", s->chunk_directory, id, index);
     DeleteFileA(path);
 }
+static void rollback_share(DbStorage *s, const char *id) {
+    size_t i;
+    EnterCriticalSection(&s->lock);
+    for (i = 0; i < s->file_count; i++)
+        if (s->files[i].used && !strcmp(s->files[i].manifest.id, id)) {
+            free(s->files[i].manifest.chunk_hashes);
+            memmove(&s->files[i], &s->files[i + 1],
+                    (s->file_count - i - 1) * sizeof(s->files[0]));
+            memset(&s->files[--s->file_count], 0, sizeof(s->files[0]));
+            break;
+        }
+    for (i = 0; i < s->local_count;) {
+        if (!strcmp(s->local[i].file_id, id)) {
+            char path[MAX_PATH];
+            snprintf(path, sizeof(path), "%s\\%s_%u.chunk", s->chunk_directory, id,
+                     s->local[i].index);
+            DeleteFileA(path);
+            free(s->local[i].data);
+            s->local[i] = s->local[--s->local_count];
+        } else {
+            ++i;
+        }
+    }
+    for (i = 0; i < 32; i++)
+        if (s->assemblies[i].used && !strcmp(s->assemblies[i].file_id, id)) {
+            free(s->assemblies[i].data);
+            free(s->assemblies[i].coverage);
+            memset(&s->assemblies[i], 0, sizeof(s->assemblies[i]));
+        }
+    LeaveCriticalSection(&s->lock);
+}
 static int send_manifest(DbStorage *s, const DbManifest *m, const struct sockaddr_in *to,
                          int wait) {
     char payload[DB_MAX_DATAGRAM - DB_HEADER_SIZE], quoted[600], *p = payload;
@@ -774,6 +805,8 @@ int db_storage_share(DbStorage *s, const char *path) {
     size_t count = 0, i, j, n, self = DB_PEER_CAP;
     uint8_t transfer[16];
     DbStoredFile *f;
+    int registered = 0;
+    memset(&m, 0, sizeof(m));
     n = db_peer_snapshot(s->peers, peers, DB_PEER_CAP, NULL);
     if (n < 2) {
         fprintf(stderr, "Share needs at least one other online peer.\n");
@@ -810,6 +843,7 @@ int db_storage_share(DbStorage *s, const char *path) {
     memcpy(f->manifest.chunk_hashes, m.chunk_hashes, (count ? count : 1) * 65);
     f->used = 1;
     s->file_count++;
+    registered = 1;
     LeaveCriticalSection(&s->lock);
     for (i = 0; i < n; i++)
         if (i != self && !send_manifest(s, &m, &peers[i].address, 1))
@@ -840,6 +874,10 @@ int db_storage_share(DbStorage *s, const char *path) {
     db_file_free(&m, chunks, count);
     return 1;
 fail:
+    if (registered)
+        rollback_share(s, m.id);
+    fprintf(stderr, "Sharing %s failed; partial local state was cleared. You can retry.\n",
+            path ? path : "file");
     free(holders);
     db_file_free(&m, chunks, count);
     return 0;
