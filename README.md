@@ -150,18 +150,23 @@ For computers on a physical LAN, open inbound UDP for the chosen ports in
 Windows Firewall and allow outbound UDP; all machines must be on a LAN that
 permits peer-to-peer traffic. This project has no relay or NAT traversal.
 
-### Build a Python GUI
+### Run the Python GUI
 
-There is no Python GUI in the repository today. To make one while keeping
-Python peers compatible with each other, build a UI on the existing Python
-protocol and peer modules rather than porting the C wire protocol. PySide6 is a
-good choice for a modern Windows desktop interface; Tkinter is a smaller
-standard-library option. Keep sockets, discovery, chat, storage, and download
-logic in the existing backend. Let worker threads run network operations and
-send updates to the GUI through Qt signals (or Tkinter's `after` queue), since
-the UI toolkit must only be updated on its main thread. A future GUI written
-this way will still use the Python 20-byte DBP header and will not join C
-sessions, which use a different 8-byte protocol.
+The PySide6 GUI reuses the Python peer backend and has its own interface. In
+the Conda environment where PySide6 is installed, run:
+
+```powershell
+conda activate cn
+python -m pip install -r requirements-gui.txt
+python -m src.gui.app --port 9001 --name Peer1 --shared-dir .\shared\peer1
+```
+
+Start additional copies in separate terminals with ports `9002`, `9003`, and
+`9004` and different names/shared directories. The GUI supports group and
+direct chat, peer status, file sharing, and downloads. It uses the Python
+20-byte DBP header, so it communicates with Python peers but not the C app,
+which has a separate 8-byte protocol. PySide6 must be installed into the same
+Python environment used to launch the GUI.
 
 Browse the [Python source](src/), [protocol specification](docs/cn_report/PROTOCOL_SPEC.md), [architecture](docs/se/ARCHITECTURE_4PLUS1.md), and [requirements](docs/se/SRS.md).
 
