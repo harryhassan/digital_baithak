@@ -466,12 +466,17 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def default_shared_dir(port: int) -> Path:
+    """Return a writable per-peer directory independent of the launch CWD."""
+    return Path.home() / "DigitalBaithak" / "shared" / f"peer_{port}"
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if not 1 <= args.port <= 65535:
         raise SystemExit("--port must be in 1..65535")
     if args.shared_dir is None:
-        args.shared_dir = str(Path("shared") / f"peer_{args.port}")
+        args.shared_dir = str(default_shared_dir(args.port))
     app = QApplication(sys.argv[:1])
     if args.name is None:
         setup = PeerSetupDialog(args.port, args.shared_dir)

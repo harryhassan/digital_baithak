@@ -60,6 +60,14 @@ def qapp():
     return QApplication.instance() or QApplication([])
 
 
+def test_default_shared_directory_is_in_user_profile(monkeypatch, tmp_path) -> None:
+    monkeypatch.setattr(gui_app.Path, "home", lambda: tmp_path)
+
+    assert gui_app.default_shared_dir(9017) == (
+        tmp_path / "DigitalBaithak" / "shared" / "peer_9017"
+    )
+
+
 def test_gui_renders_group_chat_and_refreshes_manifest_list(qapp, monkeypatch) -> None:
     monkeypatch.setattr(gui_app, "PeerCLI", FakePeerCLI)
     window = gui_app.DigitalBaithakWindow(
