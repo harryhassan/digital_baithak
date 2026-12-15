@@ -7,7 +7,7 @@
 
 <p align="center">
   <a href="digital_baithak_c/README.md">Windows C app</a> &nbsp; ◆ &nbsp;
-  <a href="#python-reference-version">Earlier Python version</a> &nbsp; ◆ &nbsp;
+  <a href="#run-the-python-gui">Python GUI + download</a> &nbsp; ◆ &nbsp;
   <a href="digital_baithak_c/docs/protocol.md">C protocol</a> &nbsp; ◆ &nbsp;
   <a href="docs/se/SRS.md">Project requirements</a>
 </p>
@@ -117,7 +117,7 @@ The earlier Python test suite covers protocol and discovery, ordered chat, distr
 
 ## 🐍 Python reference version
 
-The Python implementation was the **previous version** and remains in the repository as a runnable CLI and reference design. It uses Python 3.11+, a 20-byte header, modular protocol/membership/chat/storage/transfer packages, and a terminal interface.
+The Python implementation was the **previous version** and remains in the repository as a runnable CLI, GUI, and reference design. It uses Python 3.11+, a 20-byte header, modular protocol/membership/chat/storage/transfer packages, and a PySide6 desktop interface.
 
 Run it from the repository root:
 
@@ -158,6 +158,12 @@ permits peer-to-peer traffic. This project has no relay or NAT traversal.
 
 ### Run the Python GUI
 
+Download the ready-to-run [Windows Python GUI executable](python_release/DigitalBaithakPython.exe).
+It is a standalone Windows x64 build and does not require Python or Conda on
+the computer running it. Start a separate copy for each peer and assign each
+copy a different UDP port. The executable is also available at
+`python_release/DigitalBaithakPython.exe` in this repository.
+
 The PySide6 GUI reuses the Python peer backend and has its own interface. In
 the Conda environment where PySide6 is installed, run:
 
@@ -191,7 +197,9 @@ bundles Python and PySide6, so recipient Windows x64 PCs do not need a separate
 Python installation. To make or update the EXE, use the commands above; build
 output under `dist/` is ignored by Git, while the script and dependency files
 are tracked so the executable can be rebuilt locally. This GUI/EXE connects to
-Python peers only; the C GUI uses a separate wire protocol.
+Python peers only; the C GUI uses a separate wire protocol. The committed
+download is rebuilt from the Python source; rebuild it with the commands above
+after changing the application.
 
 The GUI reports message delivery acknowledgments, shows file upload progress,
 and notifies connected peers when an upload starts, advances, completes, or
