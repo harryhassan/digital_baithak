@@ -14,7 +14,10 @@ from PySide6.QtCore import QObject, QRunnable, QThreadPool, Qt, QTimer, Signal
 from PySide6.QtGui import QTextCursor
 from PySide6.QtWidgets import (
     QApplication,
+    QDialog,
+    QDialogButtonBox,
     QFileDialog,
+    QFormLayout,
     QHBoxLayout,
     QLabel,
     QLineEdit,
@@ -23,6 +26,7 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMessageBox,
     QPushButton,
+    QSpinBox,
     QSplitter,
     QTextBrowser,
     QVBoxLayout,
@@ -83,6 +87,58 @@ class GuiTask(QRunnable):
             self.signals.finished.emit(self.label, True, detail)
         except Exception as exc:  # Surface backend errors in the GUI status bar.
             self.signals.finished.emit(self.label, False, str(exc))
+
+
+class PeerSetupDialog(QDialog):
+    """Small first-run form, especially useful for launching several peers."""
+
+    def __init__(self, port: int, shared_dir: str) -> None:
+        super().__init__()
+        self.setWindowTitle("Set up this Digital Baithak peer")
+        self.setMinimumWidth(520)
+        layout = QVBoxLayout(self)
+        form = QFormLayout()
+        self.name_input = QLineEdit()
+        self.name_input.setPlaceholderText("For example: Peer1")
+        self.port_input = QSpinBox()
+        self.port_input.setRange(1, 65535)
+        self.port_input.setValue(port)
+        self.shared_input = QLineEdit(str(Path(shared_dir).expanduser()))
+        browse = QPushButton("Browse…")
+        browse.clicked.connect(self._browse_shared_dir)
+        directory_row = QHBoxLayout()
+        directory_row.addWidget(self.shared_input, 1)
+        directory_row.addWidget(browse)
+        form.addRow("Display name", self.name_input)
+        form.addRow("UDP port", self.port_input)
+        form.addRow("Shared/download folder", directory_row)
+        layout.addLayout(form)
+        note = QLabel("For multiple peers on one laptop, give each copy a different port.")
+        note.setWordWrap(True)
+        note.setObjectName("muted")
+        layout.addWidget(note)
+        buttons = QDialogButtonBox(
+            QDialogButtonBox.StandardButton.Ok | QDialogButtonBox.StandardButton.Cancel
+        )
+        buttons.accepted.connect(self._accept_if_valid)
+        buttons.rejected.connect(self.reject)
+        layout.addWidget(buttons)
+
+    def _browse_shared_dir(self) -> None:
+        directory = QFileDialog.getExistingDirectory(
+            self, "Choose shared and download folder", self.shared_input.text()
+        )
+        if directory:
+            self.shared_input.setText(directory)
+
+    def _accept_if_valid(self) -> None:
+        if not self.name_input.text().strip():
+            QMessageBox.information(self, "Name required", "Enter a display name for this peer.")
+            return
+        if not self.shared_input.text().strip():
+            QMessageBox.information(self, "Folder required", "Choose a shared/download folder.")
+            return
+        self.accept()
 
 
 class DigitalBaithakWindow(QMainWindow):
@@ -400,7 +456,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--port", type=int, default=9001)
     parser.add_argument("--name", default=None)
     parser.add_argument("--bootstrap", type=_parse_bootstrap, default=None)
-    parser.add_argument("--shared-dir", default="shared")
+    parser.add_argument("--shared-dir", default=None)
     return parser
 
 
@@ -408,13 +464,26 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if not 1 <= args.port <= 65535:
         raise SystemExit("--port must be in 1..65535")
+    if args.shared_dir is None:
+        args.shared_dir = str(Path("shared") / f"peer_{args.port}")
     app = QApplication(sys.argv[:1])
-    window = DigitalBaithakWindow(
-        port=args.port,
-        name=args.name,
-        bootstrap=args.bootstrap,
-        shared_dir=args.shared_dir,
-    )
+    if args.name is None:
+        setup = PeerSetupDialog(args.port, args.shared_dir)
+        if setup.exec() != QDialog.DialogCode.Accepted:
+            return 0
+        args.name = setup.name_input.text().strip()
+        args.port = setup.port_input.value()
+        args.shared_dir = setup.shared_input.text().strip()
+    try:
+        window = DigitalBaithakWindow(
+            port=args.port,
+            name=args.name,
+            bootstrap=args.bootstrap,
+            shared_dir=args.shared_dir,
+        )
+    except OSError as exc:
+        QMessageBox.critical(None, "Could not start peer", str(exc))
+        return 2
     window.show()
     return app.exec()
 

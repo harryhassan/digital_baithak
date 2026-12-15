@@ -168,6 +168,19 @@ direct chat, peer status, file sharing, and downloads. It uses the Python
 which has a separate 8-byte protocol. PySide6 must be installed into the same
 Python environment used to launch the GUI.
 
+Build a standalone Windows executable from the same Conda environment:
+
+```powershell
+conda activate cn
+python -m pip install -r requirements-build.txt
+.\scripts\build_python_gui.ps1
+.\dist\DigitalBaithakPython.exe --port 9001 --name Peer1 --shared-dir .\shared\peer1
+```
+
+The executable is a one-file GUI build; use a separate port for each copy.
+Build output under `dist/` is ignored by Git, while the script and dependency
+files are tracked so the executable can be rebuilt locally.
+
 Browse the [Python source](src/), [protocol specification](docs/cn_report/PROTOCOL_SPEC.md), [architecture](docs/se/ARCHITECTURE_4PLUS1.md), and [requirements](docs/se/SRS.md).
 
 ## 🧭 More project material
