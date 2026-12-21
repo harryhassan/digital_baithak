@@ -31,20 +31,33 @@ The app uses LAN UDP only. Wi-Fi client isolation, VPNs, or firewall policy can 
 
 ### Build and test
 
-Install Visual Studio 2022 Build Tools with **Desktop development with C++**, CMake, and the Windows SDK. In Developer PowerShell, run:
+Install Visual Studio 2026 (or Visual Studio 2022) Build Tools with **Desktop development with C++**, CMake, and the Windows SDK. In Developer PowerShell, run:
 
 ```powershell
-cmake -S . -B build -G "Visual Studio 17 2022" -A x64
+cmake -S . -B build -G "Visual Studio 18 2026" -A x64
 cmake --build build --config Release
 ctest --test-dir build -C Release --output-on-failure
 ```
 
-Optional startup arguments:
+Visual Studio 2022 users can replace the generator with `"Visual Studio 17 2022"`.
+
+Optional GUI startup arguments:
 
 ```powershell
 build\Release\digital_baithak.exe --name Alice --port 9001
 build\Release\digital_baithak.exe --name Bob --port 9002 --bootstrap 192.168.1.20:9001
 ```
+
+### Run in a terminal (`--cli`)
+
+Pass `--cli` to run in the terminal instead of opening the native window (each peer needs its own terminal and UDP port):
+
+```powershell
+build\Release\digital_baithak.exe --cli --name Alice --port 9001 --shared-dir .\shared\peer1
+build\Release\digital_baithak.exe --cli --name Bob --port 9002 --bootstrap 127.0.0.1:9001 --shared-dir .\shared\peer2
+```
+
+Use `/help`, `/status`, `/peers`, `/share <file>`, `/files`, `/download <file_id> <destination>`, `/dm <peer_id> <text>`, and `/leave`. Plain text sends an ordered group message. You can substitute `release\DigitalBaithak.exe` for the prebuilt executable. For the full four-peer walkthrough, sample-file generation, and failover demo steps, see the [root README](../README.md#run-the-c-app-in-a-terminal---cli).
 
 ## 📎 Share and download files
 

@@ -27,7 +27,7 @@ Digital Baithak has **two implementations**. The **Python application came first
 
 | | **C11 Windows app — current** | **Python app — earlier** |
 |---|---|---|
-| User interface | Native Win32 fireside GUI | Terminal CLI |
+| User interface | Native Win32 fireside GUI and terminal (`--cli`) | Terminal CLI and PySide6 GUI |
 | Network | UDP over a shared LAN | UDP over a shared LAN |
 | Peer identity | 1-byte numeric ID; up to 255 peers | 8-character text ID |
 | Packet header | 8 bytes | 20 bytes |
@@ -82,6 +82,66 @@ ctest --test-dir build -C Release --output-on-failure
 Visual Studio 2022 users can replace the generator with `"Visual Studio 17 2022"`. On Windows PowerShell, run the executable as `build\Release\digital_baithak.exe`.
 
 See the [C README](digital_baithak_c/README.md) for startup options, firewall recovery, sharing steps, and limits.
+
+### Run the C app in a terminal (`--cli`)
+
+The same C executable supports an interactive terminal mode via `--cli` (no GUI window opens). Use `$exe = '.\digital_baithak_c\build\Release\digital_baithak.exe'` for a local VS 2026 build, or `$exe = '.\digital_baithak_c\release\DigitalBaithak.exe'` for the prebuilt executable.
+
+1. **Create two distinct 2 MiB sample files per peer** (run once from the repository root in PowerShell):
+
+   ```powershell
+   $demo = Join-Path (Get-Location) 'shared\cli-demo'
+   New-Item -ItemType Directory -Force -Path (Join-Path $demo 'downloads') | Out-Null
+   foreach ($peer in 1..4) {
+       $dir = Join-Path $demo "peer$peer"
+       New-Item -ItemType Directory -Force -Path $dir | Out-Null
+       foreach ($file in 1..2) {
+           $bytes = [byte[]]::new(2MB)
+           $bytes[0] = [byte]$peer
+           $bytes[1] = [byte]$file
+           $bytes[-1] = [byte](10 * $peer + $file)
+           [System.IO.File]::WriteAllBytes((Join-Path $dir "peer$peer-file$file.bin"), $bytes)
+       }
+   }
+   ```
+
+2. **Start four C peers** (one PowerShell window per peer; adjust `$repo` and `$exe` as needed):
+
+   ```powershell
+   # Terminal 1 — Peer1 (bootstrap)
+   $repo = (Get-Location).Path
+   $exe = Join-Path $repo 'digital_baithak_c\build\Release\digital_baithak.exe'
+   & $exe --cli --name Peer1 --port 9001 --shared-dir "$repo\shared\cli-demo\peer1"
+
+   # Terminal 2 — Peer2
+   & $exe --cli --name Peer2 --port 9002 --bootstrap 127.0.0.1:9001 --shared-dir "$repo\shared\cli-demo\peer2"
+
+   # Terminal 3 — Peer3
+   & $exe --cli --name Peer3 --port 9003 --bootstrap 127.0.0.1:9001 --shared-dir "$repo\shared\cli-demo\peer3"
+
+   # Terminal 4 — Peer4
+   & $exe --cli --name Peer4 --port 9004 --bootstrap 127.0.0.1:9001 --shared-dir "$repo\shared\cli-demo\peer4"
+   ```
+
+   For separate computers on the same LAN, replace `127.0.0.1:9001` with the first computer's LAN IP and port (for example, `192.168.1.20:9001`) and allow inbound/outbound UDP in Windows Firewall.
+
+3. **Interactive C CLI commands:**
+
+   ```text
+   /help
+   /status
+   /peers
+   Hello from Peer1!
+   /dm <peer_id> A private message
+   /share C:\path\to\digital_baithak\shared\cli-demo\peer1\peer1-file1.bin
+   /files
+   /download <file_id> C:\path\to\digital_baithak\shared\cli-demo\downloads\peer1-file1.bin
+   /leave
+   ```
+
+   Plain text sends an ordered group message. Wait until `/peers` shows all expected peers before sharing: with **two peers**, each 64 KiB chunk has one balanced copy (downloadable while both stay online); with **three or more peers** (four for the demo), each chunk gets two distinct replicas for single-peer failure recovery.
+
+4. **Mid-download failover demo:** Share a larger file between **20–40 MiB** (keeping it safely below the C protocol's ~58 MiB single-datagram manifest ceiling), start `/download` on another peer, then close one replica holder mid-transfer. The downloader requests missing chunks from surviving replicas and verifies the reconstructed file with SHA-256.
 
 ## 📡 How peer sharing works
 
