@@ -722,3 +722,71 @@ def test_seed_default_shared_files_reuses_existing_files_without_overwriting(
     assert existing_file.stat().st_mtime_ns == original_mtime
     assert len(list(shared_dir.iterdir())) == 2
     assert len(transports[peer_ids[0]].sent) == sent_count
+
+
+def test_replicate_file_excludes_failed_peer_even_if_readded_during_retry():
+    peer_ids = ["PEER0001", "PEER0002", "PEER0003", "PEER0004"]
+    addresses, transports, tables, registries, managers = make_routed_cluster(peer_ids)
+
+    class AlwaysFailsPeer2(RoutedFakeReliableTransport):
+        def __init__(self):
+            super().__init__(peer_ids[0], addresses[peer_ids[0]])
+            self.routes = transports[peer_ids[0]].routes
+            self.peer2_attempts = 0
+
+        def wait_for_ack(self, seq_num, timeout=None):
+            packet, address = self.sent[seq_num - 1]
+            if packet.msg_type == MsgType.CHUNK_STORE and address == addresses[peer_ids[1]]:
+                self.peer2_attempts += 1
+                return False
+            return True
+
+    flaky_transport = AlwaysFailsPeer2()
+    managers[peer_ids[0]]._transport = flaky_transport
+    contents = b"r" * CHUNK_SIZE
+    manifest = make_sized_manifest([contents])
+    retry_count = 0
+
+    def on_progress(_current, _total, state):
+        nonlocal retry_count
+        if state == "retrying":
+            retry_count += 1
+            # Simulate background discovery re-adding PEER0002 immediately.
+            host, port = addresses[peer_ids[1]]
+            tables[peer_ids[0]].upsert_peer(peer_ids[1], host, port)
+
+    assignments = managers[peer_ids[0]].replicate_file(
+        manifest,
+        [contents],
+        progress_callback=on_progress,
+    )
+
+    assert retry_count == 1
+    assert flaky_transport.peer2_attempts == 1
+    assert peer_ids[1] not in assignments[0]
+    assert peer_ids[1] not in registries[peer_ids[0]].get_chunk_holders(manifest.file_id, 0)
+    assert len(assignments[0]) == 2
+
+
+def test_sync_peer_skips_in_progress_upload():
+    chunks = [bytes([index + 1]) * CHUNK_SIZE for index in range(2)]
+    manifest = make_sized_manifest(chunks)
+    peers = PeerTable()
+    peers.upsert_peer("NEWPEER1", "127.0.0.1", 9002)
+    transport = FakeReliableTransport("LOCAL001")
+    registry = ManifestRegistry()
+    registry.register_manifest(manifest)
+    for chunk_index in range(len(chunks)):
+        registry.add_chunk_holder(manifest.file_id, chunk_index, "LOCAL001")
+    manager = ReplicaManager(
+        transport,
+        peers,
+        registry,
+        chunk_store={(manifest.file_id, index): chunk for index, chunk in enumerate(chunks)},
+    )
+    manager._replicating_files.add(manifest.file_id)
+
+    transferred = manager.sync_peer("NEWPEER1")
+
+    assert transferred == {}
+    assert transport.sent == []

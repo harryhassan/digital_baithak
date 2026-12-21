@@ -103,6 +103,8 @@ class PeerCLI:
         self._interactive_output = output is None and bool(self.output_stream.isatty())
         self.prompt = "db> "
         self._output_lock = threading.RLock()
+        self._sync_lock = threading.Lock()
+        self._syncing_peers: set[str] = set()
         self._stopped = False
         self.shared_dir = Path(shared_dir).expanduser()
         self.shared_dir.mkdir(parents=True, exist_ok=True)
@@ -245,7 +247,28 @@ class PeerCLI:
         self.write_line(f"[{prefix} {sender}] {text}")
 
     def _on_peer_joined(self, info: PeerInfo) -> None:
-        self.replicas.on_peer_joined(info)
+        if self._stopped:
+            return
+        with self._sync_lock:
+            if info.peer_id in self._syncing_peers:
+                return
+            self._syncing_peers.add(info.peer_id)
+        threading.Thread(
+            target=self._sync_peer_background,
+            args=(info,),
+            name=f"dbp-sync-{info.peer_id}",
+            daemon=True,
+        ).start()
+
+    def _sync_peer_background(self, info: PeerInfo) -> None:
+        try:
+            if not self._stopped:
+                self.replicas.on_peer_joined(info)
+        except Exception:
+            pass
+        finally:
+            with self._sync_lock:
+                self._syncing_peers.discard(info.peer_id)
 
     def _on_peer_left(self, peer_id: str) -> None:
         self.discovery.note_peer_left(peer_id)

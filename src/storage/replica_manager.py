@@ -16,8 +16,10 @@ import uuid
 
 from src.membership.peer_table import PeerInfo, PeerTable
 from src.protocol.constants import (
+    ACK_TIMEOUT,
     CHUNK_SIZE,
     HEADER_SIZE,
+    MAX_RETRIES,
     MAX_UDP_DATAGRAM_SIZE,
     MAX_UDP_PAYLOAD,
     REPLICATION_FACTOR,
@@ -33,6 +35,7 @@ _FRAGMENT_HEADER_SIZE = _FRAGMENT_HEADER.size
 _MAX_FRAGMENT_DATA = min(MAX_UDP_PAYLOAD, MAX_UDP_DATAGRAM_SIZE) - HEADER_SIZE - _FRAGMENT_HEADER_SIZE
 _MAX_PENDING_TRANSFERS = 512
 _ASSEMBLY_TTL_SECONDS = 60.0
+_FRAGMENT_WINDOW = 8
 
 
 class ReliableTransport(Protocol):
@@ -108,10 +111,16 @@ class ReplicaManager:
         self._lock = threading.RLock()
         self._assemblies: dict[tuple[str, bytes, bytes, int], _FragmentAssembly] = {}
         self._verified_unannounced: dict[tuple[str, int], bytes] = {}
+        self._replicating_files: set[str] = set()
         self._transport.register_handler(MsgType.CHUNK_STORE, self._handle_chunk_store)
         self._transport.register_handler(MsgType.FILE_ANNOUNCE, self._handle_file_announce)
 
-    def plan_placement(self, total_chunks: int) -> dict[int, tuple[str, ...]]:
+    def plan_placement(
+        self,
+        total_chunks: int,
+        *,
+        _excluded_peers: frozenset[str] = frozenset(),
+    ) -> dict[int, tuple[str, ...]]:
         """Return a balanced, deterministic assignment for each chunk."""
         if isinstance(total_chunks, bool) or not isinstance(total_chunks, int) or total_chunks < 0:
             raise ValueError("total_chunks must be a non-negative integer")
@@ -120,8 +129,9 @@ class ReplicaManager:
         local_id = self._canonical_peer_id(self._transport.sender_id)
         peer_ids = {local_id}
         peer_ids.update(
-            self._canonical_peer_id(peer.peer_id)
+            canonical
             for peer in self._peer_table.get_active_peers(exclude_peer_id=self._transport.sender_id)
+            if (canonical := self._canonical_peer_id(peer.peer_id)) not in _excluded_peers
         )
         ordered_ids = sorted(peer_ids)
         if len(ordered_ids) < 2:
@@ -157,18 +167,45 @@ class ReplicaManager:
         chunks: Sequence[bytes | ChunkData],
         *,
         progress_callback: Callable[[int, int, str], None] | None = None,
+        _excluded_peers: frozenset[str] = frozenset(),
     ) -> dict[int, tuple[str, ...]]:
         """Store chunks, report byte progress, and announce the completed manifest."""
         normalized = self._validate_file_chunks(manifest, chunks)
+        added_guard = False
+        with self._lock:
+            if manifest.file_id not in self._replicating_files:
+                self._replicating_files.add(manifest.file_id)
+                added_guard = True
+        try:
+            return self._replicate_file_locked_guard(
+                manifest,
+                normalized,
+                progress_callback=progress_callback,
+                _excluded_peers=_excluded_peers,
+            )
+        finally:
+            if added_guard:
+                with self._lock:
+                    self._replicating_files.discard(manifest.file_id)
+
+    def _replicate_file_locked_guard(
+        self,
+        manifest: FileManifest,
+        normalized: list[bytes],
+        *,
+        progress_callback: Callable[[int, int, str], None] | None = None,
+        _excluded_peers: frozenset[str] = frozenset(),
+    ) -> dict[int, tuple[str, ...]]:
         # Preserve any earlier successful sharing of the same content. A failed
         # retry should only remove state created by this invocation.
         preexisting = self._registry.get_manifest(manifest.file_id) is not None
-        assignments = self.plan_placement(len(normalized))
+        assignments = self.plan_placement(len(normalized), _excluded_peers=_excluded_peers)
         self._registry.register_manifest(manifest)
         local_id = self._canonical_peer_id(self._transport.sender_id)
         peers_by_id = {
-            self._canonical_peer_id(peer.peer_id): peer
+            canonical: peer
             for peer in self._peer_table.get_active_peers(exclude_peer_id=self._transport.sender_id)
+            if (canonical := self._canonical_peer_id(peer.peer_id)) not in _excluded_peers
         }
 
         completed_bytes = 0
@@ -190,6 +227,7 @@ class ReplicaManager:
                         else:
                             failed_peer_id = None
                     if failed_peer_id is not None:
+                        next_excluded = _excluded_peers | {self._canonical_peer_id(failed_peer_id)}
                         self._peer_table.remove_peer(failed_peer_id)
                         self._registry.remove_peer_from_all(failed_peer_id)
                         for previous_index in range(len(normalized)):
@@ -203,6 +241,7 @@ class ReplicaManager:
                                 manifest,
                                 normalized,
                                 progress_callback=progress_callback,
+                                _excluded_peers=next_excluded,
                             )
                         except Exception:
                             if not preexisting:
@@ -232,6 +271,7 @@ class ReplicaManager:
             failed_ids = {self._canonical_peer_id(peer_id) for peer_id in exc.peer_ids}
             if not failed_ids:
                 raise
+            next_excluded = _excluded_peers | failed_ids
             for peer in self._peer_table.get_active_peers(
                 exclude_peer_id=self._transport.sender_id
             ):
@@ -250,6 +290,7 @@ class ReplicaManager:
                     manifest,
                     normalized,
                     progress_callback=progress_callback,
+                    _excluded_peers=next_excluded,
                 )
             except Exception:
                 if not preexisting:
@@ -390,7 +431,13 @@ class ReplicaManager:
             raise ReplicaPlacementError(f"Peer {peer_id} is not active")
         target_id = self._canonical_peer_id(peer_id)
         manifest_entries = json.loads(self._registry.to_json()).get("manifests", [])
-        manifests = [FileManifest.from_dict(entry) for entry in manifest_entries]
+        with self._lock:
+            active_uploads = set(self._replicating_files)
+        manifests = [
+            FileManifest.from_dict(entry)
+            for entry in manifest_entries
+            if entry.get("file_id") not in active_uploads
+        ]
         if not manifests:
             return {}
 
@@ -453,32 +500,49 @@ class ReplicaManager:
         fragment_count = (len(data) + _MAX_FRAGMENT_DATA - 1) // _MAX_FRAGMENT_DATA
         if not 1 <= fragment_count <= 0xFFFF:
             raise ReplicaPlacementError("Chunk requires an unsupported fragment count")
-        for fragment_index in range(fragment_count):
-            offset = fragment_index * _MAX_FRAGMENT_DATA
-            fragment = data[offset : offset + _MAX_FRAGMENT_DATA]
-            envelope = _FRAGMENT_HEADER.pack(
-                bytes.fromhex(manifest.file_id),
-                chunk_index,
-                chunk_digest,
-                len(data),
-                transfer_id,
-                fragment_index,
-                fragment_count,
-                offset,
-                len(fragment),
-            )
-            packet = Packet(
-                msg_type=MsgType.CHUNK_STORE,
-                seq_num=0,
-                sender_id=self._transport.sender_id,
-                payload=envelope + fragment,
-            )
-            seq_num = self._transport.send_reliable(packet, address)
-            if not self._transport.wait_for_ack(seq_num, timeout=self._ack_timeout):
-                raise ReplicaPlacementError(
-                    f"No reliable ACK storing chunk {chunk_index}, fragment "
-                    f"{fragment_index + 1}/{fragment_count}, on peer {peer_id}"
+        for batch_start in range(0, fragment_count, _FRAGMENT_WINDOW):
+            pending: list[tuple[int, int]] = []
+            for fragment_index in range(
+                batch_start, min(batch_start + _FRAGMENT_WINDOW, fragment_count)
+            ):
+                offset = fragment_index * _MAX_FRAGMENT_DATA
+                fragment = data[offset : offset + _MAX_FRAGMENT_DATA]
+                envelope = _FRAGMENT_HEADER.pack(
+                    bytes.fromhex(manifest.file_id),
+                    chunk_index,
+                    chunk_digest,
+                    len(data),
+                    transfer_id,
+                    fragment_index,
+                    fragment_count,
+                    offset,
+                    len(fragment),
                 )
+                packet = Packet(
+                    msg_type=MsgType.CHUNK_STORE,
+                    seq_num=0,
+                    sender_id=self._transport.sender_id,
+                    payload=envelope + fragment,
+                )
+                seq_num = self._transport.send_reliable(packet, address)
+                pending.append((fragment_index, seq_num))
+            budget = (
+                self._ack_timeout
+                if self._ack_timeout is not None
+                else ACK_TIMEOUT * (MAX_RETRIES + 1) + 0.5
+            )
+            deadline = time.monotonic() + budget
+            for fragment_index, seq_num in pending:
+                wait_timeout = (
+                    self._ack_timeout
+                    if self._ack_timeout is not None
+                    else max(0.05, deadline - time.monotonic())
+                )
+                if not self._transport.wait_for_ack(seq_num, timeout=wait_timeout):
+                    raise ReplicaPlacementError(
+                        f"No reliable ACK storing chunk {chunk_index}, fragment "
+                        f"{fragment_index + 1}/{fragment_count}, on peer {peer_id}"
+                    )
 
     def _broadcast_manifest(self, manifest: FileManifest) -> tuple[str, ...]:
         payload = self._manifest_payload(manifest)

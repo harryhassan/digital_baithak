@@ -873,6 +873,65 @@ def test_gossip_peer_list_once_converges_full_mesh_without_broadcast() -> None:
         assert "peer0001" in table_c
 
 
+def test_peer_join_sync_does_not_deadlock_recv_loop(tmp_path) -> None:
+    """Syncing a seeded manifest/chunk on peer join must run off _recv_loop so ACKs flow."""
+    import io
+    from src.cli.app import PeerCLI
+
+    sock_1 = ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="sync0001", ack_timeout=0.05)
+    sock_2 = ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="sync0002", ack_timeout=0.05)
+    peer_1 = PeerCLI(
+        name="Peer1",
+        bootstrap=None,
+        shared_dir=tmp_path / "p1",
+        transport=sock_1,
+        output=io.StringIO(),
+    )
+    peer_2 = PeerCLI(
+        name="Peer2",
+        bootstrap=("127.0.0.1", sock_1.port),
+        shared_dir=tmp_path / "p2",
+        transport=sock_2,
+        output=io.StringIO(),
+    )
+    try:
+        chunk_data = b"Z" * 1024
+        chunk_sha = hashlib.sha256(chunk_data).hexdigest()
+        manifest = FileManifest(
+            file_id=chunk_sha,
+            filename="sync.bin",
+            file_size=len(chunk_data),
+            file_sha256=chunk_sha,
+            total_chunks=1,
+            chunk_hashes=[chunk_sha],
+        )
+        peer_1.registry.register_manifest(manifest)
+        peer_1.replicas.chunk_store[(manifest.file_id, 0)] = chunk_data
+        peer_1.registry.add_chunk_holder(manifest.file_id, 0, "SYNC0001")
+
+        # Keep broadcasts strictly on loopback/disabled ports so the test is hermetic.
+        peer_1.discovery.port_range = ()
+        peer_2.discovery.port_range = ()
+
+        peer_2.discovery.discover(broadcast=False, wait_for_bootstrap=True)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline:
+            if (
+                peer_2.registry.get_manifest(manifest.file_id) is not None
+                and peer_2.replicas.get_chunk(manifest.file_id, 0) == chunk_data
+            ):
+                break
+            time.sleep(0.02)
+
+        assert peer_2.registry.get_manifest(manifest.file_id) is not None
+        assert peer_2.replicas.get_chunk(manifest.file_id, 0) == chunk_data
+        assert "sync0002" in peer_1.peer_table
+        assert "sync0001" in peer_2.peer_table
+    finally:
+        peer_2.stop()
+        peer_1.stop()
+
+
 
 
 

@@ -55,6 +55,11 @@ class ReliableUDPSocket:
         try:
             self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
             self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
+            for opt in (socket.SO_RCVBUF, socket.SO_SNDBUF):
+                try:
+                    self._sock.setsockopt(socket.SOL_SOCKET, opt, 262144)
+                except OSError:
+                    pass
             if hasattr(socket, "SIO_UDP_CONNRESET"):
                 try:
                     self._sock.ioctl(socket.SIO_UDP_CONNRESET, False)

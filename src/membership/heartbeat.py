@@ -186,7 +186,12 @@ class HeartbeatMonitor:
             return
         removed = self.peer_table.remove_peer(peer_id)
         if removed is not None:
-            self._notify_peer_left(removed.peer_id)
+            threading.Thread(
+                target=self._notify_peer_left,
+                args=(removed.peer_id,),
+                name=f"dbp-leave-{removed.peer_id}",
+                daemon=True,
+            ).start()
 
     def _heartbeat_loop(self) -> None:
         while not self._stop_event.wait(self.heartbeat_interval):
