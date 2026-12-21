@@ -723,5 +723,156 @@ def test_four_peer_cross_module_integration_and_clean_shutdown() -> None:
             assert not t.is_alive()
 
 
+def test_bidirectional_peer_list_converges_mesh_without_broadcast() -> None:
+    """When C bootstraps via B (who knows A), A and C both discover each other."""
+    with (
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="peer0001") as sock_a,
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="peer0002") as sock_b,
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="peer0003") as sock_c,
+    ):
+        table_a, table_b, table_c = PeerTable(), PeerTable(), PeerTable()
+        PeerDiscovery(sock_a, table_a, display_name="PeerA", advertise_host="127.0.0.1", port_range=())
+        disc_b = PeerDiscovery(
+            sock_b,
+            table_b,
+            display_name="PeerB",
+            advertise_host="127.0.0.1",
+            port_range=(),
+            bootstrap_addr=sock_a.local_addr,
+        )
+        disc_c = PeerDiscovery(
+            sock_c,
+            table_c,
+            display_name="PeerC",
+            advertise_host="127.0.0.1",
+            port_range=(),
+            bootstrap_addr=sock_b.local_addr,
+        )
+
+        disc_b.discover(broadcast=False, wait_for_bootstrap=True)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and ("peer0001" not in table_b or "peer0002" not in table_a):
+            time.sleep(0.02)
+        assert "peer0001" in table_b
+        assert "peer0002" in table_a
+
+        # Peer C only contacts Peer B; PEER_LIST triggers a direct JOIN from C to A.
+        disc_c.discover(broadcast=False, wait_for_bootstrap=True)
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and (
+            "peer0001" not in table_c or "peer0003" not in table_a or "peer0003" not in table_b
+        ):
+            time.sleep(0.02)
+        assert "peer0001" in table_c
+        assert "peer0002" in table_c
+        assert "peer0003" in table_a
+        assert "peer0003" in table_b
+
+
+def test_unknown_peer_heartbeat_and_chat_trigger_self_healing_join() -> None:
+    """An unknown peer sending HEARTBEAT or CHAT_MSG causes automatic bidirectional JOIN."""
+    with (
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="peer00a1") as sock_a,
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="peer00b2") as sock_b,
+    ):
+        table_a, table_b = PeerTable(), PeerTable()
+        PeerDiscovery(sock_a, table_a, display_name="PeerA", advertise_host="127.0.0.1", port_range=())
+        PeerDiscovery(sock_b, table_b, display_name="PeerB", advertise_host="127.0.0.1", port_range=())
+
+        # Peer A knows B, but B does NOT know A.
+        table_a.upsert_peer("peer00b2", "127.0.0.1", sock_b.port, display_name="PeerB")
+
+        hb = Packet(msg_type=MsgType.HEARTBEAT, seq_num=0, sender_id="peer00a1", payload=b"")
+        sock_a.send_unreliable(hb, sock_b.local_addr)
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and ("peer00a1" not in table_b or "peer00b2" not in table_a):
+            time.sleep(0.02)
+        assert "peer00a1" in table_b
+        assert "peer00b2" in table_a
+
+    with (
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="peer00c3") as sock_c,
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="peer00d4") as sock_d,
+    ):
+        table_c, table_d = PeerTable(), PeerTable()
+        PeerDiscovery(sock_c, table_c, display_name="PeerC", advertise_host="127.0.0.1", port_range=())
+        PeerDiscovery(sock_d, table_d, display_name="PeerD", advertise_host="127.0.0.1", port_range=())
+
+        # Peer C knows D, but D does NOT know C.
+        table_c.upsert_peer("peer00d4", "127.0.0.1", sock_d.port, display_name="PeerD")
+        chat = Packet.from_json(MsgType.CHAT_MSG, 0, "peer00c3", {"chat_seq": 1, "message": "hey"})
+        sock_c.send_reliable(chat, sock_d.local_addr)
+
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and ("peer00c3" not in table_d or "peer00d4" not in table_c):
+            time.sleep(0.02)
+        assert "peer00c3" in table_d
+        assert "peer00d4" in table_c
+
+
+def test_tombstone_prevents_resurrecting_departed_peer_via_third_party_gossip() -> None:
+    """Third-party PEER_LIST gossip must not immediately re-add a recently left peer."""
+    sink = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sink.bind(("127.0.0.1", 0))
+    dead_port = sink.getsockname()[1]
+    sink.close()
+
+    with (
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="peer0001") as sock_a,
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="peer0002") as sock_b,
+    ):
+        table_a, table_b = PeerTable(), PeerTable()
+        disc_a = PeerDiscovery(sock_a, table_a, display_name="PeerA", advertise_host="127.0.0.1", port_range=())
+        PeerDiscovery(sock_b, table_b, display_name="PeerB", advertise_host="127.0.0.1", port_range=())
+
+        disc_a.note_peer_left("dead0009")
+        stale_list = Packet.from_json(
+            MsgType.PEER_LIST,
+            0,
+            "peer0002",
+            {
+                "peers": [
+                    {"peer_id": "peer0002", "display_name": "PeerB", "host": "127.0.0.1", "port": sock_b.port},
+                    {"peer_id": "dead0009", "display_name": "Dead", "host": "127.0.0.1", "port": dead_port},
+                ]
+            },
+        )
+        seq = sock_b.send_reliable(stale_list, sock_a.local_addr)
+        assert sock_b.wait_for_ack(seq, timeout=2.0)
+        time.sleep(0.15)
+        assert "peer0002" in table_a
+        assert "dead0009" not in table_a
+
+
+def test_gossip_peer_list_once_converges_full_mesh_without_broadcast() -> None:
+    """When A knows B and B knows C, gossip from B converges A and C bidirectionally."""
+    with (
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="peer0001") as sock_a,
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="peer0002") as sock_b,
+        ReliableUDPSocket(host="127.0.0.1", port=0, sender_id="peer0003") as sock_c,
+    ):
+        table_a, table_b, table_c = PeerTable(), PeerTable(), PeerTable()
+        PeerDiscovery(sock_a, table_a, display_name="PeerA", advertise_host="127.0.0.1", port_range=())
+        disc_b = PeerDiscovery(sock_b, table_b, display_name="PeerB", advertise_host="127.0.0.1", port_range=())
+        PeerDiscovery(sock_c, table_c, display_name="PeerC", advertise_host="127.0.0.1", port_range=())
+
+        table_a.upsert_peer("peer0002", "127.0.0.1", sock_b.port, display_name="PeerB")
+        table_b.upsert_peer("peer0001", "127.0.0.1", sock_a.port, display_name="PeerA")
+        table_b.upsert_peer("peer0003", "127.0.0.1", sock_c.port, display_name="PeerC")
+        table_c.upsert_peer("peer0002", "127.0.0.1", sock_b.port, display_name="PeerB")
+
+        assert "peer0003" not in table_a
+        assert "peer0001" not in table_c
+
+        disc_b.gossip_peer_list_once()
+        deadline = time.monotonic() + 2.0
+        while time.monotonic() < deadline and ("peer0003" not in table_a or "peer0001" not in table_c):
+            time.sleep(0.02)
+        assert "peer0003" in table_a
+        assert "peer0001" in table_c
+
+
+
 
 

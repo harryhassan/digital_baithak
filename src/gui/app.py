@@ -342,8 +342,11 @@ class DigitalBaithakWindow(QMainWindow):
 
     def _refresh_state(self) -> None:
         self.identity_label.setText(f"Peer ID: {self.peer.transport.sender_id}")
-        remotes = self.peer.peer_table.get_active_peers(
-            exclude_peer_id=self.peer.transport.sender_id
+        remotes = sorted(
+            self.peer.peer_table.get_active_peers(
+                exclude_peer_id=self.peer.transport.sender_id
+            ),
+            key=lambda peer: ((peer.display_name or peer.peer_id).lower(), peer.peer_id),
         )
         current_ids = {peer.peer_id for peer in remotes}
         if current_ids != self._known_peer_ids:

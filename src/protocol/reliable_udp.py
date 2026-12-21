@@ -79,6 +79,7 @@ class ReliableUDPSocket:
 
         self._handlers: dict[MsgType, list[PacketHandler]] = {}
         self._global_handlers: list[PacketHandler] = []
+        self._ack_handlers: list[PacketHandler] = []
         self._failure_handlers: list[FailureHandler] = []
 
         self._stop_event = threading.Event()
@@ -154,6 +155,11 @@ class ReliableUDPSocket:
                 self._global_handlers.append(handler)
             else:
                 self._handlers.setdefault(MsgType(msg_type), []).append(handler)
+
+    def register_ack_handler(self, handler: PacketHandler) -> None:
+        """Register a callback invoked when an ACK packet is received."""
+        with self._lock:
+            self._ack_handlers.append(handler)
 
     def register_failure_handler(self, handler: FailureHandler) -> None:
         """Register a callback invoked when a reliable transmission exhausts MAX_RETRIES."""
@@ -310,6 +316,13 @@ class ReliableUDPSocket:
 
             if packet.msg_type == MsgType.ACK:
                 self._handle_ack(packet.seq_num)
+                with self._lock:
+                    ack_handlers = list(self._ack_handlers)
+                for handler in ack_handlers:
+                    try:
+                        handler(packet, addr)
+                    except Exception:
+                        pass
                 continue
 
             if packet.msg_type == MsgType.HEARTBEAT:

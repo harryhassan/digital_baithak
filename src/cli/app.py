@@ -118,6 +118,7 @@ class PeerCLI:
         self.heartbeat = HeartbeatMonitor(
             self.transport,
             self.peer_table,
+            peer_timeout=12.0,
             on_peer_left=self._on_peer_left,
         )
         self.replicas = ReplicaManager(
@@ -141,7 +142,7 @@ class PeerCLI:
             self.peer_table,
             display_name=name,
             bootstrap_addr=bootstrap,
-            on_peer_joined=self.replicas.on_peer_joined,
+            on_peer_joined=self._on_peer_joined,
         )
         self.chat = ChatManager(
             self.transport,
@@ -194,6 +195,7 @@ class PeerCLI:
     def start(self) -> None:
         """Announce this peer to the LAN and optional bootstrap peer."""
         self.discovery.discover()
+        self.discovery.start_periodic_discovery(interval=5.0)
 
     def run(self, lines: Iterable[str] | None = None) -> None:
         """Run commands from an iterable, or from the interactive terminal."""
@@ -212,6 +214,7 @@ class PeerCLI:
         if self._stopped:
             return
         self._stopped = True
+        self.discovery.stop()
         self.heartbeat.send_leave(wait=True)
         self.downloader.close()
         self.heartbeat.close()
@@ -241,7 +244,12 @@ class PeerCLI:
         prefix = "DM" if message.get("private") else "CHAT"
         self.write_line(f"[{prefix} {sender}] {text}")
 
+    def _on_peer_joined(self, info: PeerInfo) -> None:
+        self.replicas.on_peer_joined(info)
+
     def _on_peer_left(self, peer_id: str) -> None:
+        self.discovery.note_peer_left(peer_id)
+        self.chat.fifo_queue.reset_sender(peer_id)
         self.registry.remove_peer_from_all(peer_id)
         self.write_line(f"Peer left: {peer_id}")
 

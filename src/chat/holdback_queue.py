@@ -78,3 +78,11 @@ class SenderFIFOQueue:
     ) -> list[dict[str, Any]]:
         """Alias for :meth:`add_message` for packet-receive callers."""
         return self.add_message(sender_id, msg_seq, message)
+
+    def reset_sender(self, sender_id: str) -> None:
+        """Clear sequence tracking for a departed peer so a later rejoin is not blocked."""
+        if not sender_id:
+            return
+        with self._lock:
+            self.next_expected_seq.pop(sender_id, None)
+            self.holdback_buffer.pop(sender_id, None)

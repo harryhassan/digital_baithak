@@ -158,3 +158,15 @@ def test_private_message_is_sent_only_to_target_and_delivered_only_to_target() -
             "private": True,
         }
     ]
+
+
+def test_reset_sender_allows_rejoining_peer_messages_immediately() -> None:
+    queue = SenderFIFOQueue()
+
+    assert queue.add_message("peer-a", 1, {"seq": 1}) == [{"seq": 1}]
+    assert queue.add_message("peer-a", 2, {"seq": 2}) == [{"seq": 2}]
+    queue.reset_sender("peer-a")
+
+    assert queue.add_message("peer-a", 5, {"seq": 5}) == [{"seq": 5}]
+    assert queue.next_expected_seq["peer-a"] == 6
+    assert queue.holdback_buffer["peer-a"] == {}
