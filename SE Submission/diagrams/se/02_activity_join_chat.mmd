@@ -1,0 +1,45 @@
+flowchart TD
+    Start(("Start")) --> Init["Configure UDP Port, Peer ID & Shared Dir"]
+    Init --> Fork{{"Fork Concurrent Subsystems"}}
+
+    subgraph Lane1["Lane 1: Discovery & Storage Sync"]
+        direction TB
+        D1["Broadcast JOIN or Contact Bootstrap"] --> D2["Receive PEER_LIST & Update PeerTable"]
+        D2 --> D3["Receive Active FILE_ANNOUNCE Manifests"]
+        D3 --> D4["Accept Rebalanced CHUNK_STORE & Verify SHA-256"]
+    end
+
+    subgraph Lane2["Lane 2: Heartbeat & Liveness Monitor"]
+        direction TB
+        H1["Send HEARTBEAT every 2.0s"] --> H2{"Peer Silent > 6.0s?"}
+        H2 -->|No| H1
+        H2 -->|Yes| H3["Mark Dead & Fire on_peer_left Event"]
+    end
+
+    subgraph Lane3["Lane 3: Chat, File Share & Download"]
+        direction TB
+        C1{"User Action"}
+        C1 -->|Chat / DM| C2["Reliable Send + Per-Sender FIFO Queue"]
+        C1 -->|Share File| C3["Split 64 KiB, Hash, Place R>=2 (1200B frags)"]
+        C1 -->|Download| C4["Parallel Fetch >=2 Sources + SHA-256 Check"]
+        C3 --> C5{"All ACKs OK?"}
+        C5 -->|No| C6["Replan & Rollback Incomplete Manifest"]
+        C5 -->|Yes| C7["Emit TRANSFER_STATUS: completed"]
+        C4 --> C8{"Source Failed?"}
+        C8 -->|Yes| C9["Blacklist & Retry Surviving Replica"] --> C4
+        C8 -->|No| C10["Assemble & Verify Whole-File SHA-256"]
+    end
+
+    Fork --> D1
+    Fork --> H1
+    Fork --> C1
+
+    D4 --> Join{{"Join on /leave or Window Close"}}
+    H3 --> Join
+    C2 --> Join
+    C6 --> Join
+    C7 --> Join
+    C10 --> Join
+
+    Join --> Leave["Broadcast LEAVE, Clear Session Cache & Close Socket"]
+    Leave --> End(("End"))

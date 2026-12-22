@@ -1,0 +1,42 @@
+flowchart TD
+    subgraph UI["<<package>> Presentation Layer"]
+        direction LR
+        GUI["src.gui<br/>(PySide6 Desktop Window & Setup Dialog)"]
+        CLI["src.cli<br/>(PeerCLI & CommandProcessor)"]
+    end
+
+    subgraph APP["<<package>> Application & Coordination Layer"]
+        direction LR
+        CHAT["src.chat<br/>(ChatManager & SenderFIFOQueue)"]
+        TRANS["src.transfer<br/>(MultiSourceDownloader & FaultHandler)"]
+        STORE["src.storage<br/>(FileChunker, ManifestRegistry, ReplicaManager)"]
+    end
+
+    subgraph CORE["<<package>> Infrastructure & Network Layer"]
+        direction LR
+        MEM["src.membership<br/>(PeerTable, PeerDiscovery, HeartbeatMonitor)"]
+        PROTO["src.protocol<br/>(constants, Packet, ReliableUDPSocket)"]
+    end
+
+    subgraph C_APP["<<package>> digital_baithak_c (Standalone C11 Edition)"]
+        direction LR
+        C_GUI["gui.c / main.c<br/>(Win32 Fireside GUI & --cli)"]
+        C_NET["membership.c / chat.c / storage.c<br/>(8B Proto, CNG SHA-256, Winsock2)"]
+        C_GUI --> C_NET
+    end
+
+    GUI -. "<<import>>" .-> CLI
+    CLI -. "<<import>>" .-> CHAT
+    CLI -. "<<import>>" .-> TRANS
+    CLI -. "<<import>>" .-> STORE
+    CLI -. "<<import>>" .-> MEM
+    CLI -. "<<import>>" .-> PROTO
+
+    TRANS -. "<<access>>" .-> STORE
+    TRANS -. "<<use>>" .-> MEM
+    TRANS -. "<<use>>" .-> PROTO
+    CHAT -. "<<use>>" .-> MEM
+    CHAT -. "<<use>>" .-> PROTO
+    STORE -. "<<use>>" .-> MEM
+    STORE -. "<<use>>" .-> PROTO
+    MEM -. "<<import>>" .-> PROTO

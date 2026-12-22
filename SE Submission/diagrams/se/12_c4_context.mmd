@@ -1,0 +1,13 @@
+C4Context
+    title Digital Baithak - System Context Diagram (C4 Level 1)
+
+    Person(user, "Peer User", "Joins group, chats, shares files >=2 MiB, and downloads files.")
+    System(db, "Digital Baithak P2P Peer", "Serverless UDP chat and R>=2 distributed file-sharing app (Python GUI/CLI & C11 Win32/--cli).")
+    System_Ext(bootstrap, "Optional Bootstrap Peer", "Helps newcomers discover initial peer list; not required after join.")
+    System_Ext(localfs, "Local File System", "Stores user files, verified 64 KiB chunk replicas, and downloads.")
+    System_Ext(lan, "LAN / Wi-Fi Network", "Carries IPv4 UDP datagrams (ports 9001-9010) between peers.")
+
+    Rel(user, db, "Operates via GUI or CLI commands")
+    Rel(db, lan, "Broadcasts JOIN, HEARTBEAT, chat, manifests & chunks")
+    Rel(db, bootstrap, "Sends optional unicast JOIN at startup")
+    Rel(db, localfs, "Reads shared files; stores/verifies chunks")

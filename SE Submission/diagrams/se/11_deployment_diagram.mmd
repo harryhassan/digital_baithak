@@ -1,0 +1,29 @@
+flowchart TB
+    subgraph LAN["Reachable LAN / Wi-Fi Fabric (UDP Ports 9001-9010 | Windows Firewall Allowed)"]
+        direction LR
+        subgraph N1["<<device>> Laptop / Node 1 (Python EXE)"]
+            A1["DigitalBaithakPython.exe<br/>(DBP v1, 20B Header, :9001)"]
+            FS1[("User Profile Storage<br/>~/DigitalBaithak/shared/peer_9001")]
+            A1 --- FS1
+        end
+        subgraph N2["<<device>> Laptop / Node 2 (Python CLI/GUI)"]
+            A2["python -m src.gui.app<br/>(DBP v1, 20B Header, :9002)"]
+            FS2[("Local Storage<br/>shared/peer_9002")]
+            A2 --- FS2
+        end
+        subgraph N3["<<device>> Laptop / Node 3 (C11 Native)"]
+            A3["DigitalBaithak.exe (Win32 / --cli)<br/>(C11 8B Header, :9003)"]
+            FS3[("Local Storage<br/>chunks/ + shared/")]
+            A3 --- FS3
+        end
+        subgraph N4["<<device>> Laptop / Node 4 (C11 Native)"]
+            A4["DigitalBaithak.exe (Win32 / --cli)<br/>(C11 8B Header, :9004)"]
+            FS4[("Local Storage<br/>chunks/ + shared/")]
+            A4 --- FS4
+        end
+    end
+
+    A1 <-->|"DBP v1 UDP (20B header, 1200B frags)"| A2
+    A3 <-->|"C11 UDP (8B header, 60KB cap)"| A4
+    NOTE["Protocol Separation: Python DBP v1 peers and C11 peers<br/>are independent networks and do not interoperate on the wire."]
+    LAN --- NOTE

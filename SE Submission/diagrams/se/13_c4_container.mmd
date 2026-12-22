@@ -1,0 +1,23 @@
+C4Container
+    title Digital Baithak - Container Diagram Within One Peer (C4 Level 2)
+
+    Person(user, "Peer User", "Chats, shares, and downloads files.")
+    Container(ui, "Desktop GUI / CLI", "PySide6 Qt6 / Terminal / Win32", "Renders roster, chat timeline, upload progress & file dialogs.")
+    Container(mem, "Membership Service", "PeerDiscovery + HeartbeatMonitor", "Maintains active PeerTable via JOIN, PEER_LIST & HEARTBEAT.")
+    Container(chat, "Ordered Chat Service", "ChatManager + SenderFIFOQueue", "Per-sender FIFO group chat, private DMs & ACK reports.")
+    Container(store, "Distributed Storage", "ReplicaManager + ManifestRegistry", "64 KiB chunking, SHA-256, R>=2 placement & rollback.")
+    Container(dl, "Transfer & Recovery", "MultiSourceDownloader + FaultHandler", "Parallel >=2-source fetch, failover & auto re-replication.")
+    Container(proto, "Reliable UDP Engine", "ReliableUDPSocket + Packet Codec", "20B DBP v1 (Python) or 8B (C11) ARQ, dedup & framing.")
+    ContainerDb(disk, "Local Chunk Store", "File System", "Verified chunk replicas, manifests & reconstructed files.")
+
+    Rel(user, ui, "Interacts with")
+    Rel(ui, mem, "Reads peers & status")
+    Rel(ui, chat, "Sends/displays messages")
+    Rel(ui, store, "Triggers /share & progress")
+    Rel(ui, dl, "Triggers /download")
+    Rel(mem, proto, "UDP JOIN/HB/LEAVE")
+    Rel(chat, proto, "UDP CHAT_MSG/PRIVATE_MSG")
+    Rel(store, proto, "UDP FILE_ANNOUNCE/CHUNK_STORE")
+    Rel(dl, proto, "UDP CHUNK_REQUEST/CHUNK_DATA")
+    Rel(store, disk, "Persists verified chunks")
+    Rel(dl, disk, "Writes verified output")

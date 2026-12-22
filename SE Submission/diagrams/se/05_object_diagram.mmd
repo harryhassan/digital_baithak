@@ -1,0 +1,37 @@
+flowchart TB
+    subgraph Snap["Runtime Snapshot: 4 Active Peers Sharing 'demo.bin' (2.5 MiB = 40 Chunks, R = 2)"]
+        direction TB
+        subgraph M["Manifest Instance"]
+            M1["m1 : FileManifest<br/>file_id = 'a9f3...c81e'<br/>name = 'demo.bin'<br/>size = 2621440 bytes<br/>chunk_size = 65536<br/>chunk_count = 40"]
+        end
+
+        subgraph Peers["Active PeerInfo Instances"]
+            direction LR
+            P1["p1 : PeerInfo<br/>id = '1A01B2C3'<br/>host = '192.168.1.11:9001'<br/>status = 'ACTIVE'<br/>chunks held = 20 / 40"]
+            P2["p2 : PeerInfo<br/>id = '2B02C3D4'<br/>host = '192.168.1.12:9002'<br/>status = 'ACTIVE'<br/>chunks held = 20 / 40"]
+            P3["p3 : PeerInfo<br/>id = '3C03D4E5'<br/>host = '192.168.1.13:9003'<br/>status = 'ACTIVE'<br/>chunks held = 20 / 40"]
+            P4["p4 : PeerInfo<br/>id = '4D04E5F6'<br/>host = '192.168.1.14:9004'<br/>status = 'ACTIVE'<br/>chunks held = 20 / 40"]
+        end
+
+        subgraph Chunks["Sample ChunkData Replica Instances (No Peer Holds 100%)"]
+            direction LR
+            C0["c0 : ChunkData<br/>index = 0 (65,536 B)<br/>holders = {p1, p2}"]
+            C1["c1 : ChunkData<br/>index = 1 (65,536 B)<br/>holders = {p2, p3}"]
+            C2["c2 : ChunkData<br/>index = 2 (65,536 B)<br/>holders = {p3, p4}"]
+            C3["c3 : ChunkData<br/>index = 3 (65,536 B)<br/>holders = {p4, p1}"]
+        end
+
+        M1 --> C0
+        M1 --> C1
+        M1 --> C2
+        M1 --> C3
+
+        C0 -. "replica 1" .-> P1
+        C0 -. "replica 2" .-> P2
+        C1 -. "replica 1" .-> P2
+        C1 -. "replica 2" .-> P3
+        C2 -. "replica 1" .-> P3
+        C2 -. "replica 2" .-> P4
+        C3 -. "replica 1" .-> P4
+        C3 -. "replica 2" .-> P1
+    end

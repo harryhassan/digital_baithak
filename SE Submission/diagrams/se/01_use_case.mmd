@@ -1,0 +1,61 @@
+flowchart LR
+    subgraph Left["Primary Actors"]
+        direction TB
+        USER(["Peer User<br/>(CLI / PySide6 GUI / Win32 GUI)"])
+    end
+
+    subgraph Sys["Digital Baithak P2P System (DBP v1 & C11 LAN Editions)"]
+        direction TB
+        subgraph Membership["Membership & Discovery"]
+            UC01(["UC-01: Join P2P Group"])
+            UC02(["UC-02: Discover Peers & Exchange PEER_LIST"])
+            UC03(["UC-03: Maintain Heartbeat & Leave Gracefully"])
+        end
+        subgraph Chat["Messaging"]
+            UC04(["UC-04: Send Ordered Group Message"])
+            UC05(["UC-05: Send Private 1-to-1 DM"])
+        end
+        subgraph Files["Distributed File Sharing"]
+            UC06(["UC-06: Share File (64 KiB Chunks, R>=2)"])
+            UC07(["UC-07: Multi-Source Parallel Download"])
+            UC08(["UC-08: Failover to Surviving Replica"])
+            UC09(["UC-09: View Upload Progress (TRANSFER_STATUS)"])
+        end
+        subgraph Core["Shared Infrastructure"]
+            UC10(["UC-10: Reliable UDP ARQ & Dedup"])
+            UC11(["UC-11: Verify SHA-256 Integrity"])
+        end
+    end
+
+    subgraph Right["Secondary Actors"]
+        direction TB
+        REMOTE(["Remote Active Peer"])
+        BOOT(["Optional Bootstrap Peer"])
+        FS(["Local File System"])
+    end
+
+    USER --- UC01
+    USER --- UC03
+    USER --- UC04
+    USER --- UC05
+    USER --- UC06
+    USER --- UC07
+
+    UC01 -. "<<include>>" .-> UC02
+    UC01 -. "<<include>>" .-> UC10
+    UC04 -. "<<include>>" .-> UC10
+    UC05 -. "<<include>>" .-> UC10
+    UC06 -. "<<include>>" .-> UC11
+    UC06 -. "<<include>>" .-> UC10
+    UC07 -. "<<include>>" .-> UC11
+    UC08 -. "<<extend>>" .-> UC07
+    UC09 -. "<<extend>>" .-> UC06
+
+    UC02 --- BOOT
+    UC02 --- REMOTE
+    UC04 --- REMOTE
+    UC05 --- REMOTE
+    UC06 --- REMOTE
+    UC07 --- REMOTE
+    UC06 --- FS
+    UC07 --- FS

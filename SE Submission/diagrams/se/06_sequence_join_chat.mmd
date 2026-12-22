@@ -1,0 +1,36 @@
+sequenceDiagram
+    autonumber
+    participant N as Peer 4 (Newcomer)
+    participant B as Peer 1 (Bootstrap)
+    participant P2 as Peer 2 (Active)
+
+    rect rgb(235, 244, 252)
+        Note over N,P2: Phase 1 - Serverless Discovery and Membership Sync
+        N->>B: JOIN (0x01) peer_id, host, port
+        B-->>N: ACK (0x06) echo seq_num
+        B->>N: PEER_LIST (0x02) [P1, P2]
+        N-->>B: ACK (0x06)
+        Note over N: Merges peer table - bootstrap no longer needed
+        par Liveness and State Sync
+            N->>P2: HEARTBEAT (0x03) every 2.0s
+        and
+            B->>N: FILE_ANNOUNCE (0x07) + CHUNK_STORE (0x08)
+            N-->>B: ACK (0x06)
+        end
+    end
+
+    rect rgb(236, 250, 245)
+        Note over N,P2: Phase 2 - Ordered Group Chat Under Loss and Private DM
+        B->>P2: CHAT_MSG (0x05) seq=1 Salam
+        P2-->>B: ACK (0x06)
+        Note over P2: SenderFIFOQueue delivers seq=1 (next=2)
+        B-xP2: CHAT_MSG (0x05) seq=2 [LOST]
+        B->>P2: CHAT_MSG (0x05) seq=3 [Out of Order]
+        P2-->>B: ACK (0x06)
+        Note over P2: Buffers seq=3 in holdback_buffer
+        B->>P2: CHAT_MSG (0x05) seq=2 [Retransmit after 250 ms]
+        P2-->>B: ACK (0x06)
+        Note over P2: Delivers seq=2 then drains seq=3 FIFO
+        B->>N: PRIVATE_MSG (0x0B) to P4 - Review PR
+        N-->>B: ACK (0x06)
+    end

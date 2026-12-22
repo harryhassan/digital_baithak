@@ -1,0 +1,39 @@
+flowchart TB
+    subgraph PeerProc["Digital Baithak Peer Process (Component & Interface Wiring)"]
+        direction TB
+        UI_GUI["<<component>><br/>PySide6 GUI<br/>(src/gui/app.py)"]
+        UI_CLI["<<component>><br/>PeerCLI & Commands<br/>(src/cli/)"]
+
+        IF_CHAT(["<<interface>> IChatService"])
+        IF_STORE(["<<interface>> IChunkStorage"])
+        IF_DL(["<<interface>> IDownloader"])
+        IF_MEM(["<<interface>> IMembershipEvents"])
+        IF_TRANS(["<<interface>> IReliableTransport"])
+
+        C_CHAT["<<component>><br/>ChatManager + SenderFIFOQueue"]
+        C_STORE["<<component>><br/>ReplicaManager + ManifestRegistry"]
+        C_DL["<<component>><br/>MultiSourceDownloader + FaultHandler"]
+        C_MEM["<<component>><br/>PeerDiscovery + HeartbeatMonitor"]
+        C_PROTO["<<component>><br/>ReliableUDPSocket + Packet Codec"]
+
+        UI_GUI -->|uses| UI_CLI
+        UI_CLI --> IF_CHAT
+        UI_CLI --> IF_STORE
+        UI_CLI --> IF_DL
+        UI_CLI --> IF_MEM
+
+        IF_CHAT --> C_CHAT
+        IF_STORE --> C_STORE
+        IF_DL --> C_DL
+        IF_MEM --> C_MEM
+
+        C_DL -->|reads hashes/holders| IF_STORE
+        C_MEM -. "on_peer_left(id)" .-> C_DL
+        C_MEM -. "on_peer_joined(id)" .-> C_STORE
+
+        C_CHAT --> IF_TRANS
+        C_STORE --> IF_TRANS
+        C_DL --> IF_TRANS
+        C_MEM --> IF_TRANS
+        IF_TRANS --> C_PROTO
+    end

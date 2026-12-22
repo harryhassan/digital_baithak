@@ -1,0 +1,164 @@
+classDiagram
+    direction TB
+
+    class Packet {
+        +MsgType msg_type
+        +int seq_num
+        +str sender_id
+        +bytes payload
+        +pack() bytes
+        +unpack(data) Packet
+        +from_json(msg_type, seq_num, sender_id, obj) Packet
+        +json_payload() dict
+    }
+
+    class ReliableUDPSocket {
+        -socket sock
+        -dict unacked_buffer
+        -OrderedDict seen_packets
+        +send_reliable(packet, addr, wait, timeout) int
+        +send_unreliable(packet, addr) int
+        +register_handler(msg_type, handler) None
+        +close() None
+    }
+
+    class PeerInfo {
+        +str peer_id
+        +str host
+        +int port
+        +str display_name
+        +float last_seen
+        +str status
+    }
+
+    class PeerTable {
+        -dict peers
+        -RLock lock
+        +upsert_peer(peer) None
+        +remove_peer(peer_id) PeerInfo
+        +touch_peer(peer_id) None
+        +get_active_peers() list
+    }
+
+    class PeerDiscovery {
+        -ReliableUDPSocket transport
+        -PeerTable peer_table
+        +discover() None
+        +on_peer_joined(callback) None
+    }
+
+    class HeartbeatMonitor {
+        -ReliableUDPSocket transport
+        -PeerTable peer_table
+        +subscribe_on_peer_left(callback) None
+        +send_leave() None
+    }
+
+    class SenderFIFOQueue {
+        -dict next_expected_seq
+        -dict holdback_buffer
+        +push(sender_id, seq_num, msg) list
+    }
+
+    class ChatDeliveryReport {
+        +list acked_peers
+        +list failed_peers
+        +int total_peers
+    }
+
+    class ChatManager {
+        -ReliableUDPSocket transport
+        -PeerTable peer_table
+        -SenderFIFOQueue queue
+        +send_group_message(text) ChatDeliveryReport
+        +send_private_message(peer_id, text) ChatDeliveryReport
+    }
+
+    class FileChunker {
+        +int chunk_size
+        +split_file(path) list
+        +reassemble_file(chunks, expected_sha256, out) bool
+    }
+
+    class ChunkData {
+        +int index
+        +bytes data
+        +str sha256
+    }
+
+    class FileManifest {
+        +str file_id
+        +str name
+        +int size
+        +int chunk_count
+        +list chunk_sha256
+    }
+
+    class ManifestRegistry {
+        -dict manifests
+        +register(manifest) None
+        +get_chunk_holders(file_id, index) set
+    }
+
+    class ReplicaManager {
+        -ManifestRegistry registry
+        -PeerTable peer_table
+        -ReliableUDPSocket transport
+        +replicate_file(path, progress_cb) FileManifest
+        +rebalance_for_peer(peer_id) None
+    }
+
+    class MultiSourceDownloader {
+        -ManifestRegistry registry
+        -ReliableUDPSocket transport
+        -FileChunker chunker
+        +download(file_id, out_path) bool
+    }
+
+    class DownloadFaultHandler {
+        -ActivePeerTable peers
+        +on_peer_left(peer_id) None
+        +re_replicate_missing(peer_id) None
+    }
+
+    class CommandProcessor {
+        +execute(line) str
+    }
+
+    class PeerCLI {
+        +start() None
+        +share_file(path) None
+        +download_file(file_id, dest) None
+    }
+
+    class DigitalBaithakWindow {
+        -PeerCLI cli
+        -QThreadPool pool
+        +send_message() None
+        +_update_upload_progress(event) None
+    }
+
+    DigitalBaithakWindow --> PeerCLI : wraps via signals
+    PeerCLI *-- CommandProcessor
+    PeerCLI *-- PeerDiscovery
+    PeerCLI *-- HeartbeatMonitor
+    PeerCLI *-- ChatManager
+    PeerCLI *-- ReplicaManager
+    PeerCLI *-- MultiSourceDownloader
+    PeerCLI *-- DownloadFaultHandler
+    ReliableUDPSocket ..> Packet : serializes
+    PeerTable *-- "0..*" PeerInfo
+    PeerDiscovery --> PeerTable
+    PeerDiscovery --> ReliableUDPSocket
+    HeartbeatMonitor --> PeerTable
+    ChatManager *-- SenderFIFOQueue
+    ChatManager ..> ChatDeliveryReport
+    ChatManager --> ReliableUDPSocket
+    FileChunker *-- "0..*" ChunkData
+    ManifestRegistry *-- "0..*" FileManifest
+    ReplicaManager *-- ManifestRegistry
+    ReplicaManager --> FileChunker
+    ReplicaManager --> ReliableUDPSocket
+    MultiSourceDownloader --> ManifestRegistry
+    MultiSourceDownloader --> FileChunker
+    DownloadFaultHandler --> MultiSourceDownloader : failover hook

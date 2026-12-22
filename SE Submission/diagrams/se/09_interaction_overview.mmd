@@ -1,0 +1,23 @@
+flowchart TD
+    Start(("Start")) --> R1["ref: 06_sequence_join_chat<br/>(JOIN, PEER_LIST & Sync)"]
+    R1 --> D1{"User Selects Action"}
+
+    D1 -->|Group / DM| R2["ref: Ordered Chat & Private DM<br/>(ARQ + SenderFIFOQueue)"]
+    D1 -->|Share File| R3["ref: File Share & Replication<br/>(FILE_ANNOUNCE + CHUNK_STORE + TRANSFER_STATUS)"]
+    D1 -->|Download| R4["ref: 07_sequence_file_failover<br/>(Parallel CHUNK_REQUEST / CHUNK_DATA)"]
+
+    R3 --> D2{"Replica ACK OK?"}
+    D2 -->|No| R5["ref: Replan Holders & Rollback Incomplete Manifest"]
+    D2 -->|Yes| D3
+
+    R4 --> D4{"Source Peer Crashed?"}
+    D4 -->|Yes| R6["ref: Failover to Survivor & Auto Re-Replicate (R>=2)"]
+    D4 -->|No| D3
+
+    R2 --> D3{"Session Continues?"}
+    R5 --> D3
+    R6 --> D3
+
+    D3 -->|Yes| D1
+    D3 -->|No /leave| R7["ref: Graceful LEAVE & Session Cleanup"]
+    R7 --> End(("End"))

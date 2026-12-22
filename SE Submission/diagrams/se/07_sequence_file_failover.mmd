@@ -1,0 +1,44 @@
+sequenceDiagram
+    autonumber
+    participant O as Peer 1 (Owner)
+    participant P2 as Peer 2 (Replica A)
+    participant P3 as Peer 3 (Replica B)
+    participant D as Peer 4 (Downloader)
+
+    rect rgb(255, 247, 237)
+        Note over O,D: Phase 1 - File Share & R>=2 Placement (1200B UDP Frags)
+        O->>P2: FILE_ANNOUNCE (0x07) [final holder map]
+        O->>P3: FILE_ANNOUNCE (0x07) [final holder map]
+        P2-->>O: ACK (0x06)
+        P3-->>O: ACK (0x06)
+        O--)D: TRANSFER_STATUS (0x0C) [state=uploading]
+        loop Each 64 KiB chunk (61 x <=1080B fragments)
+            O->>P2: CHUNK_STORE (0x08) [100B envelope + data]
+            P2-->>O: ACK (0x06)
+            O->>P3: CHUNK_STORE (0x08) [100B envelope + data]
+            P3-->>O: ACK (0x06)
+        end
+        O--)D: TRANSFER_STATUS (0x0C) [state=completed]
+    end
+
+    rect rgb(238, 242, 255)
+        Note over O,D: Phase 2 - Parallel Download & Mid-Download Crash Failover
+        par Request chunks concurrently
+            D->>P2: CHUNK_REQUEST (0x09) [chunk 0]
+            D->>P3: CHUNK_REQUEST (0x09) [chunk 1]
+        end
+        P3->>D: CHUNK_DATA (0x0A) [chunk 1 fragments]
+        D-->>P3: ACK (0x06)
+        Note over P2: CRASHES (Heartbeat silent > 6.0s)
+        alt Peer 2 departed before completing chunk 0
+            Note over D: DownloadFaultHandler.on_peer_left(P2)<br/>blacklists P2 & requeues chunk 0
+            D->>P3: CHUNK_REQUEST (0x09) [retry chunk 0]
+            P3->>D: CHUNK_DATA (0x0A) [chunk 0 fragments]
+            D-->>P3: ACK (0x06)
+            Note over D: Verify chunk & whole-file SHA-256 -> OK
+        end
+        opt Restore R >= 2 replication factor
+            P3->>O: CHUNK_STORE (0x08) [re-replicate missing copy]
+            O-->>P3: ACK (0x06)
+        end
+    end
